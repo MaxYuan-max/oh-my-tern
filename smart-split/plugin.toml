@@ -1,6 +1,6 @@
 schema = 1
 id = "smart-split"
 name = "智能分屏"
-version = "1.0.0"
-description = "按当前窗格的实际宽高自动选择分屏方向。"
+version = "1.2.0"
+description = "按真实行列数与分屏树结构自动选择分屏方向，同向连分与关闭窗格后自动均分。"
 window = "window.luau"

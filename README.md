@@ -9,7 +9,7 @@ Tern plugins, each one a directory with its own `plugin.toml`.
 | [connection-status](./connection-status) | How each remote pane is connected (SSH-framed UDP tunnel, direct UDP or relay) with a latency widget (text/graph/bar/ring, 10-minute history), plus a memory widget and card that follow the native one. Hosts come from a local `hosts.json` |
 | [agent-hud](./agent-hud) | A floating **Agents** panel like Tern's native HUD: state, elapsed time and location for every agent, with a row click that focuses its pane and a New agent button |
 | [hints](./hints) | Extract paths, links and resume commands (`pi --session`, `claude --resume`, `codex resume`) from the focused pane, newest first |
-| [smart-split](./smart-split) | Split the focused pane, preferring a horizontal split while the pane still has at least 46 usable rows |
+| [smart-split](./smart-split) | Split the focused pane using real terminal cols/rows and split-tree awareness, keeping readable dimensions and auto-equalizing same-axis stacks and remaining panes on close |
 
 ## Install
 
