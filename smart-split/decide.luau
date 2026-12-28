@@ -1,4 +1,4 @@
--- Split direction & same-axis equalization decisions from terminal cells and TabTree.
+-- Split direction decisions from terminal cells and TabTree.
 -- Compatible with both Tern's Luau VM and LuaJIT for unit tests.
 
 local Decide = {}
@@ -49,16 +49,6 @@ local function findPath(node, targetPane, path)
 		path[#path] = nil
 	end
 	return false
-end
-
-function Decide.count_leaves(node)
-	if type(node) ~= "table" then
-		return 0
-	end
-	if node.pane ~= nil then
-		return 1
-	end
-	return Decide.count_leaves(node[1]) + Decide.count_leaves(node[2])
 end
 
 function Decide.inspect_tree(root, targetPane)
@@ -221,11 +211,9 @@ function Decide.choose(metrics)
 		axis = (ratio >= Decide.FALLBACK_COL_ROW_RATIO) and "right" or "down"
 	end
 
-	local equalize = (axis == "down" and kV >= 2) or (axis == "right" and kH >= 2)
 	return {
 		axis = axis,
 		command = (axis == "down") and "split_down" or "split_right",
-		equalize = equalize,
 		next_cols = nextCols,
 		next_rows = nextRows,
 	}

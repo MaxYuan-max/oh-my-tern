@@ -1,10 +1,10 @@
 --!strict
 -- Ctrl+Shift+Enter: split the focused pane using real terminal cols/rows and
--- split-tree chain awareness, equalizing when adding to a same-axis stack.
+-- split-tree chain awareness. Pane balancing is delegated to Tern's native
+-- `balance_splits` setting (0.9.57+).
 -- Native split commands preserve Tern's host, cwd and new-block preferences.
 local Decide: any = require("./decide")
 
-local EQUALIZE_TIMEOUT_MS = 2000
 local DEFAULT_FILE_TREE_WIDTH = 260
 local CHROME_HEIGHT_PX = 50
 local CHROME_WIDTH_PX = 6
@@ -30,135 +30,11 @@ if not daemonSocket and configDir then
 	daemonSocket = configDir .. "/daemon.sock"
 end
 
--- Track which tab each tiled pane belongs to (excluding floating/parked panes)
--- so pane_closed knows the tab to rebalance even if focus fires before pane_closed.
-local tiledPaneTab: { [number]: number } = {}
-
-local function syncTiledPanes(cx: any, replace: boolean?)
-	local ok, panes = pcall(function()
-		return cx.session:panes()
-	end)
-	if not ok or type(panes) ~= "table" then
-		return
-	end
-	if replace then
-		tiledPaneTab = {}
-	end
-	for _, p in panes do
-		if type(p) == "table" and type(p.pane) == "number" then
-			if type(p.tab) == "number" and not p.floating and not p.parked then
-				tiledPaneTab[p.pane] = p.tab
-			else
-				tiledPaneTab[p.pane] = nil
-			end
-		end
-	end
-end
-
--- Seed on hot reload too (window_start only runs once per window).
-pcall(function()
-	tern.timer(0, function(cx: any)
-		if cx then
-			syncTiledPanes(cx, true)
-		end
-	end)
-end)
-
-tern.on("window_start", function(cx: any)
-	syncTiledPanes(cx, true)
-end)
-
 -- An intervening focus change cancels the asynchronous state read, even if
 -- focus returns to the original pane before it completes.
 local focusRevision = 0
-tern.on("focus", function(_ev: any, cx: any)
+tern.on("focus", function()
 	focusRevision += 1
-	syncTiledPanes(cx)
-end)
-
-tern.on("tab_created", function(_ev: any, cx: any)
-	syncTiledPanes(cx)
-end)
-
-tern.on("float_moved", function(_ev: any, cx: any)
-	syncTiledPanes(cx)
-end)
-
-tern.on("session_ended", function(_ev: any, cx: any)
-	syncTiledPanes(cx, true)
-end)
-
-type PendingEqualize = {
-	tab: number,
-	timer: any?,
-}
-
-local pendingEqualize: PendingEqualize? = nil
-
-local function clearPendingEqualize()
-	local current = pendingEqualize
-	pendingEqualize = nil
-	if current and current.timer then
-		pcall(function()
-			current.timer:cancel()
-		end)
-	end
-end
-
-local function scheduleEqualize(tab: number)
-	clearPendingEqualize()
-	local entry: PendingEqualize = { tab = tab, timer = nil }
-	pendingEqualize = entry
-	local ok, handle = pcall(function()
-		return tern.timer(EQUALIZE_TIMEOUT_MS, function()
-			if pendingEqualize == entry then
-				pendingEqualize = nil
-			end
-		end)
-	end)
-	if ok then
-		entry.timer = handle
-	end
-end
-
-tern.on("pane_created", function(ev: any, cx: any)
-	syncTiledPanes(cx)
-	local pending = pendingEqualize
-	if not pending then
-		return
-	end
-	local tab = cx.session:tab_of(ev.pane)
-	if tab == pending.tab then
-		clearPendingEqualize()
-		pcall(function()
-			cx.layout:even(tab)
-		end)
-	end
-end)
-
-tern.on("pane_closed", function(ev: any, cx: any)
-	local tab = tiledPaneTab[ev.pane]
-	tiledPaneTab[ev.pane] = nil
-	if tab ~= nil then
-		local layout = cx.session:layout(tab)
-		if layout and layout.root and Decide.count_leaves(layout.root) >= 2 then
-			pcall(function()
-				cx.layout:even(tab)
-			end)
-		end
-	end
-	syncTiledPanes(cx)
-end)
-
-tern.on("tab_closed", function(ev: any)
-	if pendingEqualize and ev.tab == pendingEqualize.tab then
-		clearPendingEqualize()
-	end
-	for pane, tab in tiledPaneTab do
-		if tab == ev.tab then
-			tiledPaneTab[pane] = nil
-		end
-	end
 end)
 
 local function readSetting(cx: any, key: string): any
@@ -282,25 +158,7 @@ local function smartSplit(cx: any)
 			end
 
 			local decision = Decide.choose(metrics)
-			local shouldEqualize = decision.equalize and tab ~= nil
-			local beforeLeaves = if shouldEqualize and layout and layout.root
-				then Decide.count_leaves(layout.root)
-				else 0
-
-			if shouldEqualize and tab then
-				scheduleEqualize(tab)
-			end
 			currentCx:command(decision.command)
-
-			if shouldEqualize and tab then
-				local afterLayout = currentCx.session:layout(tab)
-				if afterLayout and Decide.count_leaves(afterLayout.root) > beforeLeaves then
-					clearPendingEqualize()
-					pcall(function()
-						currentCx.layout:even(tab)
-					end)
-				end
-			end
 		end)
 	end)
 	if not ok then
