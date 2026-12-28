@@ -1,0 +1,13 @@
+size 1280 800
+ready
+plugins run plugin.agent-hud.toggle
+wait 200
+shot open
+click .ahud-close
+wait 150
+shot closed
+plugins run plugin.agent-hud.toggle
+wait 200
+plugins run plugin.agent-hud.toggle
+wait 150
+shot toggled-off
