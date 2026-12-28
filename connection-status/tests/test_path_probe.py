@@ -13,12 +13,13 @@ MAXY = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 PID = 39821
 
 
-def line(thread, message, pid=PID, level="INFO"):
-    return "2026-11-06T13:30:48.042+08:00 %d  %s %25s stencil_tern: %s\n" % (pid, level, thread, message)
+def line(thread, message, pid=PID, level="INFO", target="stencil_tern"):
+    return "2026-11-06T13:30:48.042+08:00 %d  %s %25s %s: %s\n" % (pid, level, thread, target, message)
 
 
-def connected(thread, way, verb="connected"):
-    return line(thread, "remote client %s relay=warm way=%s answered_ms=470 logged_in_ms=946" % (verb, way))
+def connected(thread, way, verb="connected", target="stencil_tern"):
+    return line(thread, "remote client %s relay=warm way=%s answered_ms=470 logged_in_ms=946" % (verb, way),
+                target=target)
 
 
 def relayed(endpoint):
@@ -72,6 +73,23 @@ class ConnectionWayTests(unittest.TestCase):
                       connected("tern-remote-aaaaaaaaaa…", "over UDP to 127.0.0.1:18376"), pid=PID)
         feed(labels, line("tern-remote-aaaaaaaaaa…", "remote connection lost", pid=1234))
         self.assertEqual(labels["aaaaaaaaaa…"]["mode"], "loopback")
+
+    def test_tern_1_0_log_target_matches_direct_relay_and_ended(self):
+        labels = feed({},
+                      connected("tern-remote-host-a.example.com", "over UDP to 192.0.2.41:7709",
+                                "reconnected", target="tern"),
+                      connected("tern-remote-bbbbbbbbbb…", relayed(MAXY), "reconnected", target="tern"),
+                      line("tern-relay", "remote connection now direct host=%s addr=[::ffff:10.0.0.9]:8376 "
+                                         "rtt_ms=Some(208)" % MAXY, target="tern"))
+        self.assertEqual((labels["host-a.example.com"]["mode"], labels["host-a.example.com"]["addr"]),
+                         ("direct", "192.0.2.41:7709"))
+        self.assertEqual((labels["bbbbbbbbbb…"]["mode"], labels["bbbbbbbbbb…"]["addr"]),
+                         ("direct", "[::ffff:10.0.0.9]:8376"))
+        feed(labels,
+             line("tern-relay", "remote connection back on the relay host=" + MAXY, target="tern"),
+             line("tern-remote-host-a.example.com", "remote connection lost", level="WARN", target="tern"))
+        self.assertEqual(labels["bbbbbbbbbb…"]["mode"], "relay")
+        self.assertNotIn("host-a.example.com", labels)
 
 
 class IncrementalReadTests(unittest.TestCase):

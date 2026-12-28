@@ -29,7 +29,8 @@ class MemoryPanelLayoutTests(unittest.TestCase):
             (root / "crates/tern/goldens").mkdir(parents=True)
             fixture = root / "crates/plugins/fixtures/connection-status"
             fixture.mkdir(parents=True)
-            shutil.copyfile(SOURCE / "plugin.toml", fixture / "plugin.toml")
+            for name in ("plugin.toml", "connect_ui.luau", "connect.css"):
+                shutil.copyfile(SOURCE / name, fixture / name)
             gib = 1024 ** 3
             sample = {
                 "used_bytes": int(18.2 * gib), "total_bytes": 24 * gib,
@@ -118,12 +119,12 @@ end})
                     ctl("font", "19")
                     ctl("ui-font-size", "17")
                     ctl("reduce-motion", "on")
-                    ctl("plugins", "fixtures")
+                    ctl("plugins", "load", str(fixture))
                     original = {pane["id"] for pane in ctl("state")["panes"]}
                     command("legacy-open")
                     self.assertNotEqual({pane["id"] for pane in ctl("state")["panes"]}, original)
                     (fixture / "window.luau").write_text(window_source)
-                    ctl("plugins", "fixtures")
+                    ctl("plugins", "load", str(fixture))
                     wait_for(lambda: {pane["id"] for pane in ctl("state")["panes"]} == original)
                     ctl("widgets", "set", "connection-status/memory@ring")
                     command("fixture-step")
@@ -132,6 +133,8 @@ end})
                     # Hovering shows the card just above the widget, with no extra pane or PiP.
                     ctl("hover", widget)
                     wait_for(lambda: ctl("tree", card)["count"] == 1)
+                    # The card eases into place over a few frames; measure where it rests.
+                    ctl("wait", "250")
                     self.assertEqual(ctl("state")["pips"], [])
                     popup = ctl("tree", card)["nodes"][0]["rect"]
                     button = ctl("tree", widget)["nodes"][0]["rect"]

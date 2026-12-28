@@ -1,0 +1,11 @@
+# Bottom-docked host chooser overlay.modal for connection-status.
+size 1280 800
+wait 150
+
+plugins run plugin.connection-status.connect
+wait 200
+shot connect-open
+
+key Escape
+wait 120
+shot connect-closed

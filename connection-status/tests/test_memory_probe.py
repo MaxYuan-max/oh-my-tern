@@ -1,7 +1,5 @@
 import importlib.util
-import json
 import struct
-import subprocess
 from pathlib import Path
 import unittest
 from tempfile import TemporaryDirectory
@@ -14,10 +12,19 @@ probe = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(probe)
 GiB = 1024 ** 3
 MiB = 1024 ** 2
+UNLIMITED = "9223372036854771712\n"
 
 
 def components(sample):
     return {item["id"]: (item["bytes"], item["included"]) for item in sample["breakdown"]}
+
+
+def cgroup(directory, used, limit, stat=None):
+    directory.mkdir(parents=True)
+    (directory / "memory.usage_in_bytes").write_text("{}\n".format(used))
+    (directory / "memory.limit_in_bytes").write_text("{}\n".format(limit))
+    if stat is not None:
+        (directory / "memory.stat").write_text(stat)
 
 
 def vm_stats(anonymous, purgeable, wired, compressed, file_backed, page_size=16384):
@@ -30,11 +37,9 @@ def vm_stats(anonymous, purgeable, wired, compressed, file_backed, page_size=163
 
 class MemoryAccountingTests(unittest.TestCase):
     def test_container_uses_charged_ram_and_scoped_hierarchical_components(self):
-        sample = probe.container_memory(json.dumps({
-            "cgroup_version": 1, "ram_used_bytes": 6 * GiB, "ram_limit_bytes": 8 * GiB,
-            "cache_bytes": 2 * GiB, "swap_used_bytes": 77,
-        }), "total_rss {}\ntotal_cache {}\ntotal_inactive_file {}\ntotal_swap 123\nhierarchical_memsw_limit {}\n".format(
-            3 * GiB, 2 * GiB, GiB, 40 * GiB))
+        stat = "total_rss {}\ntotal_cache {}\ntotal_inactive_file {}\ntotal_swap 123\nhierarchical_memsw_limit {}\n".format(
+            3 * GiB, 2 * GiB, GiB, 40 * GiB)
+        sample = probe.container_memory("{}\n".format(6 * GiB), "{}\n".format(8 * GiB), stat)
         self.assertEqual(sample["used_bytes"], 6 * GiB)
         self.assertEqual(sample["working_set_bytes"], 5 * GiB)
         self.assertEqual(sample["total_bytes"], 8 * GiB)
@@ -50,33 +55,31 @@ class MemoryAccountingTests(unittest.TestCase):
         self.assertEqual(sample["swap_used_bytes"], 123)
         self.assertNotIn("swap_total_bytes", sample)
 
-    def test_missing_hierarchical_counters_are_unknown_not_helper_zero(self):
-        text = json.dumps({"cgroup_version": 1, "ram_used_bytes": 6 * GiB, "ram_limit_bytes": 8 * GiB,
-                           "cache_bytes": 2 * GiB, "swap_used_bytes": 0})
+    def test_missing_hierarchical_counters_are_unknown_not_zero(self):
         for stat in (None, "rss 5\ncache 10\nswap 0\nhierarchical_memsw_limit 123\n",
                      "total_rss -1\ntotal_cache -1\ntotal_swap -1\n"):
             with self.subTest(stat=stat):
-                sample = probe.container_memory(text, stat)
+                sample = probe.container_memory(str(6 * GiB), str(8 * GiB), stat)
                 self.assertEqual(components(sample), {"used": (6 * GiB, True), "headroom": (2 * GiB, False)})
                 self.assertNotIn("working_set_bytes", sample)
                 self.assertNotIn("swap_used_bytes", sample)
                 self.assertNotIn("swap_total_bytes", sample)
 
     def test_working_set_uses_only_a_valid_hierarchical_inactive_file_counter(self):
-        text = json.dumps({"cgroup_version": 1, "ram_used_bytes": 6 * GiB, "ram_limit_bytes": 8 * GiB})
+        used, limit = str(6 * GiB), str(8 * GiB)
         for stat in (f"inactive_file {GiB}\ntotal_cache {2 * GiB}\n", "total_inactive_file -1\n",
                      "total_inactive_file unknown\n", f"total_inactive_file {6 * GiB}\n",
                      f"total_inactive_file {7 * GiB}\n"):
             with self.subTest(stat=stat):
-                sample = probe.container_memory(text, stat)
+                sample = probe.container_memory(used, limit, stat)
                 self.assertNotIn("working_set_bytes", sample)
                 self.assertEqual(sample["used_bytes"], 6 * GiB)
                 self.assertEqual(sample["available_bytes"], 2 * GiB)
-        self.assertEqual(probe.container_memory(text, "total_inactive_file 0\n")["working_set_bytes"], 6 * GiB)
+        self.assertEqual(probe.container_memory(used, limit, "total_inactive_file 0\n")["working_set_bytes"], 6 * GiB)
 
     def test_inconsistent_container_snapshots_do_not_invent_a_negative_remainder(self):
-        text = json.dumps({"cgroup_version": 1, "ram_used_bytes": 6 * GiB, "ram_limit_bytes": 8 * GiB})
-        sample = probe.container_memory(text, "total_rss {}\ntotal_cache {}\ntotal_swap 0\n".format(5 * GiB, 2 * GiB))
+        sample = probe.container_memory(str(6 * GiB), str(8 * GiB),
+                                        "total_rss {}\ntotal_cache {}\ntotal_swap 0\n".format(5 * GiB, 2 * GiB))
         self.assertEqual(components(sample), {"used": (6 * GiB, True), "headroom": (2 * GiB, False)})
         self.assertEqual(sample["swap_used_bytes"], 0)
 
@@ -113,19 +116,25 @@ class MemoryAccountingTests(unittest.TestCase):
             probe.linux_memory("MemTotal: 8 kB\nMemAvailable: 9 kB\n")
 
     def test_invalid_or_missing_limits_cannot_become_host_totals(self):
-        for limit in (0, -1, True, "8589934592"):
+        for limit in ("0", "-1", "", "max", "8589934592.0", "8 GiB", UNLIMITED):
             with self.subTest(limit=limit), self.assertRaises(ValueError):
-                probe.container_memory(json.dumps({"cgroup_version": 1, "ram_used_bytes": GiB, "ram_limit_bytes": limit}))
-        with self.assertRaises(KeyError):
-            probe.container_memory('{"cgroup_version":1,"ram_used_bytes":1024}')
-        for version in (2, True):
-            with self.subTest(version=version), self.assertRaises(ValueError):
-                probe.container_memory(json.dumps({"cgroup_version": version, "ram_used_bytes": 1024,
-                                                   "ram_limit_bytes": 8192}))
+                probe.container_memory(str(GiB), limit)
+        with self.assertRaises(ValueError):
+            probe.container_memory(str(GiB), UNLIMITED, "hierarchical_memory_limit " + UNLIMITED)
+        for usage in ("", "-1", "1e3", "12 34", "unknown"):
+            with self.subTest(usage=usage), self.assertRaises(ValueError):
+                probe.container_memory(usage, str(8 * GiB))
+
+    def test_the_tightest_of_the_own_and_ancestor_limits_is_the_total(self):
+        for own, hierarchical in ((UNLIMITED, 4 * GiB), (str(8 * GiB), 4 * GiB), (str(4 * GiB), 8 * GiB),
+                                  (str(4 * GiB), int(UNLIMITED))):
+            with self.subTest(own=own, hierarchical=hierarchical):
+                sample = probe.container_memory(str(GiB), own, "hierarchical_memory_limit {}\n".format(hierarchical))
+                self.assertEqual(sample["total_bytes"], 4 * GiB)
+                self.assertEqual(sample["available_bytes"], 3 * GiB)
 
     def test_limit_reduction_keeps_real_over_limit_usage(self):
-        sample = probe.container_memory(json.dumps({"cgroup_version": 1, "ram_used_bytes": 6 * GiB,
-                                                    "ram_limit_bytes": 4 * GiB}))
+        sample = probe.container_memory(str(6 * GiB), str(4 * GiB))
         self.assertEqual(sample["used_bytes"], 6 * GiB)
         self.assertEqual(sample["ratio"], 1.5)
         self.assertEqual(sample["available_bytes"], 0)
@@ -327,7 +336,7 @@ class ProcessMemoryTests(unittest.TestCase):
 
 
 class ProbeScopeTests(unittest.TestCase):
-    def test_container_stat_uses_most_specific_bound_mount_and_decodes_spaces(self):
+    def test_container_uses_most_specific_bound_mount_and_decodes_spaces(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
             proc = root / "proc"
@@ -335,33 +344,35 @@ class ProbeScopeTests(unittest.TestCase):
             (proc / "self/cgroup").write_text("6:memory:/docker/a/child\n")
             bound = root / "container memory"
             broad = root / "broader"
-            (bound / "child").mkdir(parents=True)
-            (broad / "docker/a/child").mkdir(parents=True)
-            (bound / "child/memory.stat").write_text("total_rss 123\n")
-            (broad / "docker/a/child/memory.stat").write_text("total_rss 999\n")
+            cgroup(bound / "child", 123, 8 * GiB)
+            cgroup(broad / "docker/a/child", 999, 8 * GiB)
             mount = str(bound).replace(" ", "\\040")
             (proc / "self/mountinfo").write_text(
                 "11 10 0:2 / {} ro - cgroup cgroup rw,memory\n".format(broad) +
                 "12 10 0:3 /docker/a {} ro - cgroup cgroup rw,memory\n".format(mount))
-            self.assertEqual(probe.container_stat(proc), "total_rss 123\n")
+            self.assertEqual(probe.container_directories(proc), [bound / "child", broad / "docker/a/child"])
+            files = probe.container_files(proc)
+            self.addCleanup(lambda: [stream.close() for stream in files if stream])
+            self.assertEqual(probe.container_sample(lambda sample: None, files)["used_bytes"], 123)
 
-    def test_container_stat_does_not_fall_back_to_a_neighbor_or_host(self):
+    def test_container_does_not_fall_back_to_a_neighbor_or_host(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "self").mkdir()
             (root / "self/cgroup").write_text("6:memory:/docker/a\n")
             (root / "self/mountinfo").write_text("12 10 0:3 /docker/ab /sys/fs/cgroup/memory ro - cgroup cgroup rw,memory\n")
             with self.assertRaises(ValueError):
-                probe.container_stat(root)
+                probe.container_files(root)
 
     def test_container_probe_never_substitutes_host_swap_or_processes(self):
-        usage = json.dumps({"cgroup_version": 1, "ram_used_bytes": 6 * GiB, "ram_limit_bytes": 8 * GiB,
-                            "cache_bytes": GiB, "swap_used_bytes": 0})
-        with patch.object(probe, "run", return_value=usage), \
-             patch.object(probe, "container_stat", side_effect=OSError("unreadable")), \
+        reading = probe.container_memory(str(6 * GiB), str(8 * GiB))
+        with patch.object(probe, "container_files", return_value=[]), \
+             patch.object(probe, "container_sample", return_value=reading), \
+             patch.object(probe, "execute", side_effect=AssertionError("ran a program")), \
              patch.object(probe, "linux_processes", return_value=([], 0, [])) as processes:
             sample = probe.probe("container")
         processes.assert_called_once_with(container=True)
+        self.assertEqual(sample["source"], "cgroup")
         self.assertEqual(sample["scope"], "container-cache")
         self.assertEqual(sample["pressure"], "unknown")
         self.assertNotIn("swap_used_bytes", sample)
@@ -394,9 +405,9 @@ class ProbeScopeTests(unittest.TestCase):
                 self.assertEqual(sample["pressure_full_avg10"], 0.01)
 
     def test_container_never_reads_or_reports_host_psi(self):
-        usage = json.dumps({"cgroup_version": 1, "ram_used_bytes": GiB, "ram_limit_bytes": 2 * GiB})
-        with patch.object(probe, "run", return_value=usage), \
-             patch.object(probe, "container_stat", return_value="total_rss 5\ntotal_cache 2\ntotal_swap 0\n"), \
+        reading = probe.container_memory(str(GiB), str(2 * GiB), "total_rss 5\ntotal_cache 2\ntotal_swap 0\n")
+        with patch.object(probe, "container_files", return_value=[]), \
+             patch.object(probe, "container_sample", return_value=reading), \
              patch.object(probe, "linux_processes", return_value=([], 0, [])), \
              patch.object(probe.Path, "read_text", autospec=True, side_effect=AssertionError("host file accessed")):
             sample = probe.probe("container")
@@ -405,9 +416,9 @@ class ProbeScopeTests(unittest.TestCase):
         self.assertNotIn("pressure_full_avg10", sample)
 
     def test_process_failure_does_not_discard_container_memory(self):
-        usage = json.dumps({"cgroup_version": 1, "ram_used_bytes": GiB, "ram_limit_bytes": 2 * GiB})
-        with patch.object(probe, "run", return_value=usage), \
-             patch.object(probe, "container_stat", return_value="total_swap 17\n"), \
+        reading = probe.container_memory(str(GiB), str(2 * GiB), "total_swap 17\n")
+        with patch.object(probe, "container_files", return_value=[]), \
+             patch.object(probe, "container_sample", return_value=reading), \
              patch.object(probe, "linux_processes", side_effect=ValueError("missing scope")):
             sample = probe.probe("container")
         self.assertEqual(sample["used_bytes"], GiB)
@@ -445,7 +456,7 @@ class ProbeScopeTests(unittest.TestCase):
             if argv == ["/usr/bin/vm_stat"]:
                 return vm_stats(6, 0, 2, 1, 1, page_size=4096)
             if argv[-1] == "kern.memorystatus_vm_pressure_level":
-                raise subprocess.CalledProcessError(1, argv)
+                raise probe.Failure("exit", "sysctl 退出码 1", "sysctl", code=1)
             if argv[-1] == "vm.swapusage":
                 return b"invalid"
             if argv[0] == "/bin/ps":
@@ -461,19 +472,23 @@ class ProbeScopeTests(unittest.TestCase):
         targets = (("build-a", "build-a", "container"),
                    ("linux-b", "ssh://user@linux-b.example:2222", "local"))
         for target, destination, collector in targets:
-            with self.subTest(target=target), patch.object(probe, "run", return_value='{"scope":"sample"}') as run:
-                self.assertEqual(probe.probe(target), {"scope": "sample"})
-                argv, source = run.call_args[0]
-                self.assertEqual(argv[-2:], [destination, "python3 - " + collector])
+            with self.subTest(target=target), \
+                 patch.object(probe.subprocess, "Popen", side_effect=FileNotFoundError(2, "no ssh")) as popen:
+                with self.assertRaises(probe.Failure) as failed:
+                    probe.probe(target)
+                self.assertEqual(failed.exception.report["kind"], "spawn")
+                argv = popen.call_args[0][0]
+                self.assertEqual(argv[-2], destination)
+                self.assertRegex(argv[-1], r"^python3 -c '.*' --serve " + collector + "$")
                 self.assertIn("StrictHostKeyChecking=yes", argv)
-                self.assertIn("def probe(target):", source)
 
     def test_a_host_missing_from_the_config_never_samples_this_machine(self):
         # Sampling locally under a remote host's name would report the wrong RAM with confidence.
-        with patch.object(probe, "run") as run:
-            with self.assertRaises(ValueError):
+        with patch.object(probe.subprocess, "Popen") as popen:
+            with self.assertRaises(probe.Failure) as failed:
                 probe.probe("removed-host")
-        run.assert_not_called()
+        popen.assert_not_called()
+        self.assertEqual(failed.exception.report["kind"], "config")
 
 
 if __name__ == "__main__":

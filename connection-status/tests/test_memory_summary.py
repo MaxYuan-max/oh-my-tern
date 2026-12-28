@@ -27,7 +27,8 @@ class MemorySummaryTests(unittest.TestCase):
             fixture = root / "crates/plugins/fixtures/connection-status"
             fixture.mkdir(parents=True)
             (root / "crates/tern/goldens").mkdir(parents=True)
-            shutil.copyfile(SOURCE / "plugin.toml", fixture / "plugin.toml")
+            for name in ("plugin.toml", "connect_ui.luau", "connect.css"):
+                shutil.copyfile(SOURCE / name, fixture / name)
             gib = 1024 ** 3
             sample = {
                 "used_bytes": int(18.2 * gib), "total_bytes": 24 * gib,
@@ -194,7 +195,7 @@ end}, {__index=__native.process})}, {__index=__native})
             (fixture / "window.luau").write_text(window_source + fixture_lua)
             scenario = root / "summary.txt"
             scenario.write_text(
-                "plugins fixtures\n"
+                f"plugins load {fixture}\n"
                 "widgets fixture\n"
                 "widgets set memory\n"
                 "widgets card memory\n"

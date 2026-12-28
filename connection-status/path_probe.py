@@ -7,13 +7,13 @@ import sys
 
 LOG = os.path.expanduser("~/Library/Logs/Tern/tern.log")
 LINE = re.compile(r"^(\S+)\s+(\d+)\s+(?:TRACE|DEBUG|INFO|WARN|ERROR)\s+(\S+)\s+(.*)$")
-CONNECTED = re.compile(r"stencil_tern: remote client (?:re)?connected\b(.*)$")
+LOG_TARGET = r"(?:stencil_)?tern:"
+CONNECTED = re.compile(LOG_TARGET + r" remote client (?:re)?connected\b(.*)$")
 OVER_UDP = re.compile(r"\bway=over UDP to (\S+)")
 RELAY = re.compile(r"\bway=through the relay (\S+) to endpoint ([0-9a-f]{64})\b")
-NOW_DIRECT = re.compile(r"stencil_tern: remote connection now direct host=([0-9a-f]{64}) addr=(\S+)")
-BACK_ON_RELAY = re.compile(r"stencil_tern: remote connection back on the relay host=([0-9a-f]{64})\b")
-ENDED = ("stencil_tern: remote connection lost", "stencil_tern: remote client disconnected",
-         "stencil_tern: remote session ended")
+NOW_DIRECT = re.compile(LOG_TARGET + r" remote connection now direct host=([0-9a-f]{64}) addr=(\S+)")
+BACK_ON_RELAY = re.compile(LOG_TARGET + r" remote connection back on the relay host=([0-9a-f]{64})\b")
+ENDED = re.compile(LOG_TARGET + r" remote (?:connection lost|client disconnected|session ended)\b")
 HOST_THREAD = "tern-remote-"
 
 
@@ -54,7 +54,7 @@ def consume(labels, line, pid):
         event = CONNECTED.search(rest)
         if event:
             labels[label] = connected(event.group(1), time)
-        elif any(ended in rest for ended in ENDED):
+        elif ENDED.search(rest):
             labels.pop(label, None)
         return
     # The relay reports migrations by endpoint; only relay-dialed connections know theirs.

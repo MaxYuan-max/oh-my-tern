@@ -1,7 +1,6 @@
 {
   "version": 1,
   "tunnel_script": "~/src/tern-ssh-udp/tunnel.py",
-  "container_usage": "~/bin/container-usage",
   "hosts": [
     {
       "name": "build-box",
@@ -37,11 +36,31 @@
         "files": "container-box-ssh-udp",
         "doctor": "user@container-box.localhost:28377"
       },
+      "extra_tunnels": [
+        {
+          "name": "live-audio",
+          "ssh": "build-box",
+          "port": 48376,
+          "target_host": "10.0.0.9",
+          "target_port": 48376,
+          "spares": 1,
+          "keepalive": 5,
+          "files": "container-box-live-audio-udp"
+        }
+      ],
       "udp_forward": {
         "address": "user@192.0.2.15:7709",
         "ssh": "build-box",
         "host": "build-box",
         "identity": "user@container-box"
+      },
+      "failover": {
+        "profile": "container-box",
+        "port": 7709,
+        "snap_script": "~/.local/bin/tern-session-snap",
+        "candidates": [
+          { "label": "backup-box", "ssh": "ssh://user@backup-box.example:2222", "detail": "备用容器 (UDP 7709)" }
+        ]
       },
       "memory": { "ssh": "container-box", "kind": "container" }
     }

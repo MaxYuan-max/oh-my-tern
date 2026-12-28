@@ -22,7 +22,6 @@ DATA.mkdir()
 CONFIG.write_text(json.dumps({
     "version": 1,
     "tunnel_script": "~/src/tern-ssh-udp/tunnel.py",
-    "container_usage": "~/bin/container-usage",
     "hosts": [
         {
             "name": "build-a",

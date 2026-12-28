@@ -27,13 +27,41 @@
 | `endpoint` | 可选，64 位 endpoint ID；用于识别以 ID 连接的同一条目。 |
 | `detail` | **连接主机** 列表里的说明。 |
 | `tunnel` | 可选，自动恢复隧道所需。`summary` 是路径说明；`ssh`、`target_host`、`target_port`、`files`、`doctor` 交给 `recover_tunnel.py`。省略表示该主机直接走 UDP，连接器不会检查或启动 SSH 隧道。 |
+| `extra_tunnels` | 可选，随主机一并维护的附加 SSH-framed UDP 隧道数组（如远端 Pi `/live` WebRTC 语音端口 `48376`）。每项含 `name`、`port`、`target_port`、`files`，可省略 `ssh`/`target_host` 以继承 `tunnel`；可选 `spares`（默认 1）、`keepalive`（默认 5）。 |
+| `failover` | 可选，NFS 会话快照与一键切机恢复配置。含 `profile`、`port`、`snap_script`（默认 `~/.local/bin/tern-session-snap`）与 `candidates`（备用容器 `{ label, ssh, detail }` 列表）。 |
 | `memory` | 可选，内存采样所需。`ssh` 是采集用的 SSH 目标；`kind` 为 `container`（cgroup v1 配额与工作集估算）或 `linux`（`/proc/meminfo`）。省略则该主机不显示内存。 |
 
-顶层 `tunnel_script`（默认 `~/src/tern-ssh-udp/tunnel.py`）和 `container_usage`
-（默认 `~/bin/container-usage`）可覆盖辅助脚本位置。`hosts.json` 已被 `.gitignore` 忽略，
-仓库只含示例；配置里找不到的主机不会被当作本机采样。
+顶层 `tunnel_script`（默认 `~/src/tern-ssh-udp/tunnel.py`）可覆盖隧道脚本位置。
+`hosts.json` 已被 `.gitignore` 忽略，仓库只含示例；配置里找不到的主机不会被当作本机采样。
 
 ## 版本记录
+
+1.16.20：新增命令面板动作 **切机恢复会话（从 NFS 快照）**（`plugin.connection-status.failover`）与 **立即保存会话快照（NFS）**（`plugin.connection-status.snapshot-save`），配套 `failover_host.py`。按 `hosts.json` 的 `failover` 配置选择备用容器或手动输入任意 SSH 目标，自动在新容器启动独立目录的 Tern UDP 服务、从共享 NFS 快照恢复全部标签页／分屏／会话、校验指纹与连通性、同步更新 `hosts.json` 与 `Tern/hosts` 并直接切换到新主机。
+
+1.16.12：`connection-status/rtt` 组件栏直接显示当前连接方式与延迟（如 `UDP直连 · 95 ms`、`UDP转发 · 45 ms`、`SSH隧道 · 32 ms`、`中继 · 210 ms`、`路径未知 · 95 ms`），走中继时自动标黄/标红提醒；悬停卡片新增 `方式` 与选路说明行，点 Refresh 同步重新探测日志路径。
+
+1.16.11：将 **连接主机** 选择器升级为独立的 `overlay.modal` 浮层（`connect_ui.luau` + `connect.css`），统一落点至窗口底部居中（紧贴底部 Tab Dock / 状态栏正上方，自动跟随 `--toast-bottom`），支持实时关键字过滤、`↑/↓` 与 `⌘1-9` 快选及点击遮罩 / `Esc` 退出。
+
+1.16.10：支持主机级 `extra_tunnels` 附加 UDP 隧道（如远端 Pi `/live` WebRTC 语音的本地 UDP `48376` 转发）。当主机处于已连接状态、经 **连接主机** 切换/重连或运行 `recover_tunnel.py` 时，插件按需自动检查并启动尚未运行的附加隧道，已运行时原样保留不中断；新增独立命令 `plugin.connection-status.recover-extra-tunnels` 与 `recover_tunnel.py --extra [--restart] <host>`。
+
+1.16.9：修复 5 秒轮询会永久停掉的问题。Tern 会把超出时限的回调就地中止（窗口里是 50 ms），而轮询是在刷新做完之后才预约下一次的，所以只要有一次刷新超时，之后就再也不轮询，直到插件重载。表现是：切换 pane 时组件更新一次，约 15 秒后 **内存** 显示 `—`、卡片只写“内存不可用”，延迟数值也不再变化。现在先预约下一次轮询再刷新；任何一次刷新（切换焦点、开关 pane 或 tab）发现轮询已超过 10 秒没有预约时会重新预约，且始终只有一个待触发的定时器。被中止的回调留下的“正在采样”标记超过采样时限后不再阻止新的采样。
+
+- 既没有读数也没有失败记录时，卡片第三行显示 `内存不可用 · 等待采样`，不再只有“内存不可用”。
+- `tests/test_poll.py` 在真实窗口里让一次刷新运行 300 ms：Tern 中止它之后轮询仍已预约；轮询丢失时下一次刷新补上，且只补一个。
+
+1.16.8：修复繁忙主机上 **内存** 组件仍然间歇显示 `—`（`SSH 读取超时`）。1.16.7 每次采样都新开一个 SSH 会话、一个 shell 和一个 python3，再按路径打开三个 cgroup 文件。在出问题的那台主机上，按路径打开 `/sys` 和 cgroup 下的文件要在内核里排队：打开一个 cgroup 文件 0.1–2 秒，而读一个已打开的文件不到 1 毫秒。当时整机 CPU 约 80% 空闲，容器也没有被限流，慢的只是这类打开。整条链路因此一次要 2–8 秒，实测 24 次里有 5 次超过 9 秒的预算。现在每台远端主机由一个常驻的跟随进程采样：SSH 会话和主机上的采集器只启动一次，cgroup 目录只查找一次、三个文件保持打开，之后每次采样是一次往返加三次 `pread`。本机仍是每次采样运行一次探针。
+
+- 同一主机连续 6 分钟、每 5 秒一次共 72 次采样全部成功：第一次 2.5 秒，其余约 0.22 秒。
+- 慢不等于坏。到时限还没答复的会话会保留，下一次采样接着问它，迟到的旧答复按序号丢弃；连续两次到时限才换新会话。答复过的会话中途断开时，在同一次采样里换新会话重采一次。新会话直接失败（退出码、无法解析的输出、输出超限）不重试。
+- 跟随进程在 5 分钟没有请求、输入关闭或插件重载时结束，SSH 会话和主机上的采集器随之结束；主机上的采集器 5 分钟收不到请求也会自行退出。10 秒不答复的跟随进程会被终止，并报 `探针超时`。
+- `tests/test_memory_follower.py` 在真实窗口里检查：多次采样只启动一个跟随进程；它报告失败、退出或卡住时显示不可用，并在下次采样时更换；重载后不留进程。`tests/test_memory_faults.py` 用真实子进程检查会话的保留、更换和迟到答复。
+
+1.16.7：修复容器主机的 **内存** 组件显示 `—`。容器采样原先要在主机上运行 `~/bin/container-usage`，它每次运行要按路径打开几十个 cgroup 和 `/sys` 文件。在出问题的那台主机上每次打开要排队 0.4–2 秒，一次运行十几到几十秒（用 strace 跟一次：41 秒里 36 秒花在 37 次这类打开上），超过探针时限。该工具后来还把 `ram_used_bytes` 改成了工作集，插件仍按“含缓存用量”读它，含缓存用量和工作集估算因此都偏低。现在 `kind: container` 直接读本进程 cgroup v1 的 `memory.usage_in_bytes`、`memory.limit_in_bytes` 和 `memory.stat`，不启动任何程序；`hosts.json` 的 `container_usage` 不再使用。口径不变：含缓存的计费用量、未用配额，以及 1.16.4 的工作集估算；上限取 cgroup 自身上限与 `hierarchical_memory_limit` 中较小的有限值。
+
+- 必需和可选读数分开。计费用量或上限读不到、无效，或没有有限上限时，组件显示 `—`：不填 0，不沿用上一次读数，不拿宿主机 `MemTotal` 充数。`memory.stat`、压力、交换和进程列表是可选的，缺失时保留已验证的读数，对应项显示 `—`。远端采集器先输出已验证的读数，再补上可选部分；SSH 到时限或中途退出时，取最后一行完整结果。
+- 一次探测最多等 9 秒（Tern 在 10 秒时终止探针）。退出码、无法解析的输出、输出超限和配置错误不重试；到时限的处理见 1.16.8。
+- 悬停卡第三行显示简短原因，如 `内存不可用 · SSH 读取超时`。某台主机的失败状态变化时，`tern.log` 记一行 `memory probe failed`，含 `kind`（`timeout`／`exit`／`output`／`invalid`／`read`／`spawn`／`config`／`cancelled`）、`source`、退出码、尝试次数和耗时；不转存 stderr。探针输出的 JSON 都带 `elapsed_ms`，成功时带数据来源 `source`（`cgroup`／`meminfo`／`vm_stat`）。
+- 验证（2026-12-01，Tern 0.9.40）：容器主机负载约 700 时，`container-usage --json --interval 0.1` 一次 14.5 秒，旧探针 7 秒超时；新探针对同一主机端到端约 0.7 秒，把该主机上的 `HOME` 和 `PATH` 改到找不到旧工具后结果相同。`tests/test_memory_faults.py` 用真实子进程注入故障：旧工具损坏时不被启动；必需读数超时报超时；进程列表超时保留读数；退出码、无法解析和超限的输出各自区分。`tests/test_memory_unavailable.py` 在真实窗口里检查失败时的 `—`、原因文字和日志。
 
 1.16.6：修复 **连接主机** 遇到失败条目时只切换显示、不重新拨号的问题。现在会先移除该失败连接再重连，远端 daemon 和程序继续运行；连接中／重连中的条目仍只切换显示，不会误断开。失败条目在选择器中显示“选择后重连”。
 

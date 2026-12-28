@@ -3,7 +3,7 @@ local POLL_MS = 5000
 local STALE_MS = 15000
 local RTT_HISTORY = 60
 local RTT_INTERVAL_MS = 10000
-local RTT_MAX_MS = 300
+local RTT_MAX_MS = 600
 -- Host names, addresses, tunnel summaries and endpoints belong to this installation, not to the plugin:
 -- they live in plugin-data/connection-status/hosts.json (see hosts.example.json). An empty or missing file
 -- leaves the plugin with no remote hosts rather than guessing one.
@@ -54,6 +54,8 @@ if hostConfig then
 				detail = if type(entry.detail) == "string" and entry.detail ~= "" then entry.detail
 					else "SSH 隧道 → " .. entry.name,
 				tunnel = tunnel,
+				has_extra_tunnels = type(entry.extra_tunnels) == "table" and #entry.extra_tunnels > 0,
+				failover = if type(entry.failover) == "table" then entry.failover else nil,
 			})
 			if port ~= "" then
 				SSH_TUNNELS[port] = if tunnel and type(tunnel.summary) == "string" and tunnel.summary ~= ""
@@ -74,6 +76,18 @@ local function sameTarget(address: string, target: any): boolean
 	end
 	local hostPart, port = string.match(address, "([^@]+):(%d+)$")
 	return target.port ~= "" and port == target.port and (hostPart == "127.0.0.1" or (target.alias ~= "" and hostPart == target.alias))
+end
+
+local function udpTargetFor(host: any): any
+	if not host or host.kind ~= "remote" or type(host.address) ~= "string" then
+		return nil
+	end
+	for _, target in TUNNEL_HOSTS do
+		if target.udp_address and sameTarget(host.address, target) then
+			return target
+		end
+	end
+	return nil
 end
 
 local PROBE = tern.plugin.dir .. "/path_probe.py"
@@ -270,10 +284,12 @@ end
 
 -- Callbacks waiting for a log reading that starts after they registered.
 local waiters: { (any) -> () } = {}
+local autoUpgradeUdp: ((any) -> ())? = nil
 
 -- Reads new lines of this Tern process's log; one probe at a time, at most once per poll unless forced.
 local function probe(force: boolean?)
-	if probing or (not force and tern.now() - attempted < POLL_MS - 100) then
+	-- The probe is stopped after 8 s: a flag older than that was left by a call that Tern ended before it finished.
+	if (probing and tern.now() - attempted < 9000) or (not force and tern.now() - attempted < POLL_MS - 100) then
 		return
 	end
 	probing = true
@@ -285,6 +301,9 @@ local function probe(force: boolean?)
 		redraw()
 		for _, waiter in notify do
 			waiter(cx)
+		end
+		if cx and reading and not reading.reason and autoUpgradeUdp then
+			autoUpgradeUdp(cx)
 		end
 		if cx and #waiters > 0 then
 			probe(true)
@@ -318,10 +337,84 @@ local function afterReading(fn: (any) -> ())
 	probe(true)
 end
 
+local tick: (any) -> ()
+local pollTimer: any = nil
+local polled = -math.huge
+
+local function armPoll()
+	if pollTimer then
+		pollTimer:cancel()
+	end
+	polled = tern.now()
+	pollTimer = tern.timer(POLL_MS, tick)
+end
+
+local EXTRA_CHECK_COOLDOWN_MS = 60000
+local extraEnsuring: { [string]: boolean } = {}
+local extraCheckedAt: { [string]: number } = {}
+
+local function ensureExtraTunnels(cx: any, target: any, silent: boolean, restart: boolean?)
+	if not target or not target.has_extra_tunnels then
+		return
+	end
+	local name = target.name
+	if extraEnsuring[name] then
+		if not silent then
+			cx:toast("info", "正在检查 " .. name .. " 附加隧道", "请等待上一次操作完成")
+		end
+		return
+	end
+	local now = tern.now()
+	if silent and not restart and now - (extraCheckedAt[name] or -math.huge) < EXTRA_CHECK_COOLDOWN_MS then
+		return
+	end
+	extraEnsuring[name] = true
+	extraCheckedAt[name] = now
+	local argv = { "/usr/bin/python3", tern.plugin.dir .. "/recover_tunnel.py", "--extra" }
+	if restart then
+		table.insert(argv, "--restart")
+	end
+	table.insert(argv, name)
+	if not silent then
+		cx:toast("info", "正在检查 " .. name .. " 附加隧道", "已运行时不重启，未运行时自动启动")
+	end
+	local ok = pcall(function()
+		tern.process.run(argv, { timeout_ms = 30000 }, function(result, currentCx)
+			extraEnsuring[name] = false
+			if not currentCx or silent then
+				return
+			end
+			local output = if result.timed_out then "附加隧道检查超时，已被终止" else string.sub(result.stdout .. result.stderr, 1, 1200)
+			currentCx:toast(if result.status == 0 then "success" else "error", if result.status == 0 then "附加隧道可用" else "附加隧道未就绪", output)
+		end)
+	end)
+	if not ok then
+		extraEnsuring[name] = false
+	end
+end
+
+local function ensureConnectedExtraTunnels(cx: any)
+	for _, target in TUNNEL_HOSTS do
+		if target.has_extra_tunnels then
+			for _, host in hosts do
+				if host.kind == "remote" and host.state == "connected" and sameTarget(host.address or "", target) then
+					ensureExtraTunnels(cx, target, true, false)
+					break
+				end
+			end
+		end
+	end
+end
+
 local function refresh(cx: any)
+	-- Whatever asked for this refresh, a poll that has stopped starts again with it.
+	if tern.now() - polled > POLL_MS * 2 then
+		armPoll()
+	end
 	updateHosts(cx)
 	sampleRtt(tern.now())
 	refreshMemory(cx)
+	ensureConnectedExtraTunnels(cx)
 	redraw()
 	for _, host in hosts do
 		if host.kind == "remote" and host.state == "connected" then
@@ -331,11 +424,13 @@ local function refresh(cx: any)
 	end
 end
 
-local function tick(cx: any)
+-- Tern ends a callback that runs over its budget where it stands. Armed after the work, the next
+-- poll was lost with one slow refresh, and with it all polling until the plugin was reloaded.
+tick = function(cx: any)
+	armPoll()
 	if cx then
 		refresh(cx)
 	end
-	tern.timer(POLL_MS, tick)
 end
 
 
@@ -427,6 +522,30 @@ tern.command({
 })
 
 tern.command({
+	id = "recover-extra-tunnels",
+	title = "检查并恢复当前主机附加隧道",
+	available = function(_cx) return false end,
+	run = function(cx)
+		updateHosts(cx)
+		local focused = cx.session:focused()
+		local host = if focused then paneHosts[focused] else nil
+		local target = nil
+		if host then
+			for _, candidate in TUNNEL_HOSTS do
+				if candidate.has_extra_tunnels and sameTarget(host.address or "", candidate) then
+					target = candidate
+				end
+			end
+		end
+		if not target then
+			cx:toast("info", "当前主机没有附加隧道", if host then host.name else "没有聚焦的 pane")
+			return
+		end
+		ensureExtraTunnels(cx, target, false, false)
+	end,
+})
+
+tern.command({
 	id = "hosts-config",
 	title = "查看主机配置状态",
 	available = function(_cx) return false end,
@@ -490,6 +609,20 @@ local function currentMemory(host: any): any
 		return nil
 	end
 	return sample
+end
+
+-- A probe that failed measured nothing: the widget shows "—", and its card says why in a few words.
+local function memoryUnavailable(host: any): string
+	local key = memoryKey(host)
+	if not key or host.state ~= "connected" then
+		return "内存不可用"
+	end
+	local failed = memoryReadings[key]
+	if failed and failed.reason and tern.now() - failed.checked <= STALE_MS then
+		return "内存不可用 · " .. failed.reason
+	end
+	-- Neither a reading nor a failure lately: none has come back yet, or none is being taken.
+	return "内存不可用 · 等待采样"
 end
 
 local function memoryBytes(bytes: number): string
@@ -740,9 +873,9 @@ local function memoryCard(key: string, sample: any): ({ any }, string)
 		actions = { { id = "noop", label = availableText } },
 	})
 	style(summaryRow, "grid-column: 1 / 5; display: flex; align-items: baseline; gap: 6px; min-height: 28px; line-height: 28px; margin-top: 2px;")
-	cell(summaryRow, ".wgc-k", "flex: none; overflow: visible; white-space: nowrap; font: 550 24px/28px var(--mono); font-variant-numeric: tabular-nums; letter-spacing: -0.03em; color: var(--t1);")
-	cell(summaryRow, ".wgc-v", "flex: none; min-width: 0; overflow: visible; text-align: left; white-space: nowrap; font: 400 11.5px/20px var(--mono); font-variant-numeric: tabular-nums; color: var(--t3);")
-	cell(summaryRow, ".wgc-btn", "margin-left: auto; height: auto; padding: 0; border: 0; border-radius: 0; background: none; font: 400 11.5px/20px var(--mono); font-variant-numeric: tabular-nums; color: var(--t3); pointer-events: none;")
+	cell(summaryRow, ".wgc-k", "flex: none; overflow: visible; white-space: nowrap; font: 550 24px/28px var(--sans); font-variant-numeric: tabular-nums; letter-spacing: -0.03em; color: var(--t1);")
+	cell(summaryRow, ".wgc-v", "flex: none; min-width: 0; overflow: visible; text-align: left; white-space: nowrap; font: 400 11.5px/20px var(--sans); font-variant-numeric: tabular-nums; color: var(--t3);")
+	cell(summaryRow, ".wgc-btn", "margin-left: auto; height: auto; padding: 0; border: 0; border-radius: 0; background: none; font: 400 11.5px/20px var(--sans); font-variant-numeric: tabular-nums; color: var(--t3); pointer-events: none;")
 	table.insert(rules, "@media (max-width: 359px) { " .. MEMORY_ROW .. ":nth-child(" .. tostring(summaryRow) .. ") { flex-wrap: wrap; } "
 		.. MEMORY_ROW .. ":nth-child(" .. tostring(summaryRow) .. ") .wgc-btn { margin-left: 0; width: 100%; text-align: right; } }")
 
@@ -784,7 +917,7 @@ local function memoryCard(key: string, sample: any): ({ any }, string)
 			style(index, "grid-column: " .. (if left then "1 / 3" else "3 / 5") .. "; align-items: center; gap: 6px; height: 20px; min-height: 20px; line-height: 20px; "
 				.. (if left then "margin-right: 5px;" else "margin-left: 5px;"))
 			cell(index, ".wgc-k", "flex: 1; font: 400 12px/16px var(--sans); color: var(--t3);")
-			cell(index, ".wgc-v", "flex: none; font: 400 11.5px/20px var(--mono); font-variant-numeric: tabular-nums; color: var(--t1);")
+			cell(index, ".wgc-v", "flex: none; font: 400 11.5px/20px var(--sans); font-variant-numeric: tabular-nums; color: var(--t1);")
 			local outline = if not part.included and part.id ~= "cached" then "box-shadow: inset 0 0 0 0.5px var(--l3);" else ""
 			table.insert(rules, MEMORY_ROW .. ":nth-child(" .. tostring(index) .. ")::before { content: ''; flex: none; width: 8px; height: 8px; border-radius: 2px; background: " .. memoryPartColor(slot, part) .. "; " .. outline .. " }")
 		end
@@ -856,7 +989,7 @@ local function memoryCard(key: string, sample: any): ({ any }, string)
 				if app.count > 1 then
 					table.insert(rules, MEMORY_ROW .. ":nth-child(" .. tostring(appRow) .. ") .wgc-k::after { content: " .. memoryCssString(" ×" .. tostring(app.count)) .. "; font: 400 11px/22px var(--mono); color: var(--t4); }")
 				end
-				cell(appRow, ".wgc-v", "flex: none; width: 50px; overflow: visible; text-align: right; font: 400 11.5px/22px var(--mono); font-variant-numeric: tabular-nums; color: var(--t1);")
+				cell(appRow, ".wgc-v", "flex: none; width: 50px; overflow: visible; text-align: right; font: 400 11.5px/22px var(--sans); font-variant-numeric: tabular-nums; color: var(--t1);")
 				local percent = if largest > 0 then math.clamp(app.rss_bytes / largest * 100, 0, 100) else 0
 				table.insert(rules, MEMORY_ROW .. ":nth-child(" .. tostring(appRow) .. ")::after { content: ''; position: absolute; right: 56px; top: 50%; width: 48px; height: 4px; margin-top: -2px; border-radius: 999px; background: linear-gradient(to right, rgb(from var(--t1) r g b / 55%) 0 "
 					.. string.format("%.3f", percent) .. "%, var(--l1) " .. string.format("%.3f", percent) .. "% 100%); }")
@@ -1062,39 +1195,132 @@ local function memorySample(key: string, answer: any): any
 	return sample
 end
 
+-- What failed, where and for how long goes to Tern's log, once each time a host's failure changes.
+local memoryFailures: { [string]: string } = {}
+local function memoryFailure(key: string, process: any, report: any): any
+	local kind: string, reason: string
+	if process.timed_out then
+		kind, reason = "timeout", "探针超时"
+	elseif type(report.reason) == "string" and report.reason ~= "" then
+		kind, reason = memoryText(report.kind, "failed"), memoryClip(memoryText(report.reason, ""), 120)
+	elseif process.status == 0 then
+		kind, reason = "invalid", "探针输出无效"
+	elseif process.status == -1 then
+		kind, reason = "cancelled", "探针被终止"
+	else
+		kind, reason = "exit", "探针退出码 " .. tostring(process.status)
+	end
+	local source = memoryText(report.source, "probe")
+	local signature = kind .. "/" .. source .. "/" .. reason
+	if memoryFailures[key] ~= signature then
+		memoryFailures[key] = signature
+		local function field(value: any): string
+			return if value == nil then "-" else tostring(value)
+		end
+		tern.log.warn(string.format("connection-status: memory probe failed: host=%s kind=%s source=%s status=%s code=%s attempts=%s elapsed_ms=%s detail=%s",
+			key, kind, source, field(process.status), field(report.code), field(report.attempts),
+			field(report.elapsed_ms), memoryText(report.detail, "-")))
+	end
+	return { checked = tern.now(), reason = reason }
+end
+
+local function memoryAnswer(key: string, process: any, output: string, cx: any)
+	local decoded, answer = pcall(tern.json.decode, output)
+	local sample = if process.status == 0 and decoded and type(answer) == "table" then memorySample(key, answer) else nil
+	if sample then
+		memoryReadings[key] = sample
+		memoryFailures[key] = nil
+	else
+		memoryReadings[key] = memoryFailure(key, process, if decoded and type(answer) == "table" then answer else {})
+	end
+	if cx then
+		updateHosts(cx)
+		syncMemoryStyle(cx)
+	end
+	redraw()
+end
+
+-- A remote host is sampled through a follower: one probe process that keeps its SSH session and the
+-- host's collector between samples, and answers each line written to it with one sample. Starting a
+-- session, a shell and python3 for every sample took longer than a sample may on a loaded host.
+local MEMORY_WAIT_MS = 10000
+local memoryFollowers: { [string]: any } = {}
+
+local function followMemory(key: string): any
+	local follower: any = {}
+	follower.child = tern.process.spawn({ "/usr/bin/python3", MEMORY_PROBE, "--follow", key }, {
+		stdout = function(line, cx)
+			if memoryFollowers[key] == follower and follower.asked then
+				follower.asked = nil
+				memoryAnswer(key, { status = 0 }, line, cx)
+			end
+		end,
+		exit = function(result, cx)
+			if memoryFollowers[key] ~= follower then
+				return
+			end
+			memoryFollowers[key] = nil
+			-- A follower that was idle ends itself with status 0; only a failed one owes an explanation.
+			if follower.asked and result.status ~= 0 then
+				memoryAnswer(key, { status = result.status }, "", cx)
+			end
+		end,
+	})
+	memoryFollowers[key] = follower
+	return follower
+end
+
 local function sampleMemory(host: any)
 	local key = memoryKey(host)
 	local now = tern.now()
-	if not key or host.state ~= "connected" or memoryBusy[key]
-		or now - (memoryAttempted[key] or -math.huge) < POLL_MS - 100 then
+	if not key or host.state ~= "connected" then
 		return
 	end
-	memoryBusy[key] = true
+	local follower = memoryFollowers[key]
+	if follower and follower.asked and now - follower.asked > MEMORY_WAIT_MS then
+		-- The follower answers within its own budget, failures included: one that has not is stuck.
+		memoryFollowers[key] = nil
+		pcall(function()
+			follower.child:kill("kill")
+		end)
+		memoryReadings[key] = memoryFailure(key, { timed_out = true }, {})
+		redraw()
+		follower = nil
+	end
+	-- A sample is over within its wait: a busy flag older than that was left by a call that Tern ended before it finished.
+	local waited = now - (memoryAttempted[key] or -math.huge)
+	if (memoryBusy[key] and waited < MEMORY_WAIT_MS + 1000) or (follower and follower.asked) or waited < POLL_MS - 100 then
+		return
+	end
 	memoryAttempted[key] = now
 	local ok, failure = pcall(function()
-		tern.process.run({ "/usr/bin/python3", MEMORY_PROBE, key }, { timeout_ms = 10000 }, function(process, cx)
-			memoryBusy[key] = nil
-			local decoded, answer = pcall(tern.json.decode, process.stdout)
-			local sample = if process.status == 0 and decoded and type(answer) == "table" then memorySample(key, answer) else nil
-			if sample then
-				memoryReadings[key] = sample
-			else
-				memoryReadings[key] = {
-					checked = tern.now(),
-					reason = if process.timed_out then "读取内存超时"
-						elseif decoded and type(answer) == "table" then answer.reason else "读取内存失败",
-				}
-			end
-			if cx then
-				updateHosts(cx)
-				syncMemoryStyle(cx)
-			end
-			redraw()
-		end)
+		if key == "local" then
+			memoryBusy[key] = true
+			tern.process.run({ "/usr/bin/python3", MEMORY_PROBE, key }, { timeout_ms = MEMORY_WAIT_MS }, function(process, cx)
+				memoryBusy[key] = nil
+				memoryAnswer(key, process, process.stdout, cx)
+			end)
+			return
+		end
+		follower = follower or followMemory(key)
+		if not pcall(function()
+			follower.child:write("\n")
+		end) then
+			-- It ended and its exit has not been heard yet: that is no failure of this sample.
+			follower = followMemory(key)
+			follower.child:write("\n")
+		end
+		follower.asked = now
 	end)
 	if not ok then
 		memoryBusy[key] = nil
-		memoryReadings[key] = { checked = now, reason = tostring(failure) }
+		if follower and memoryFollowers[key] == follower then
+			memoryFollowers[key] = nil
+			pcall(function()
+				follower.child:kill("kill")
+			end)
+		end
+		memoryReadings[key] = memoryFailure(key, {}, { kind = "spawn", reason = "无法启动探针", detail = tostring(failure) })
 		redraw()
 	end
 end
@@ -1151,8 +1377,8 @@ local function brief(info: any): string
 end
 
 -- Calls `done(info, cx)` once the log shows how host `id` is connected (info nil: the host is gone),
--- trying up to `attempts` readings a second apart while the way is still unknown.
-local function awaitWay(id: number, attempts: number, done: (any, any) -> ())
+-- trying up to `attempts` readings a second apart while the way is still unknown or stale.
+local function awaitWay(id: number, attempts: number, done: (any, any) -> (), staleSince: string?)
 	afterReading(function(cx)
 		if not cx then
 			return
@@ -1164,9 +1390,10 @@ local function awaitWay(id: number, attempts: number, done: (any, any) -> ())
 				info = view(host)
 			end
 		end
-		if info and info.mode == "unknown" and attempts > 1 then
+		local stale = staleSince ~= nil and info ~= nil and info.since == staleSince
+		if info and (info.mode == "unknown" or stale) and attempts > 1 then
 			tern.timer(1000, function()
-				awaitWay(id, attempts - 1, done)
+				awaitWay(id, attempts - 1, done, staleSince)
 			end)
 			return
 		end
@@ -1249,6 +1476,7 @@ local function connectTarget(cx: any, target: any, checked: boolean)
 		if onRelay(host) then
 			table.insert(relayed, host)
 		elseif host.state == "connected" then
+			ensureExtraTunnels(cx, target, true, false)
 			hostOp(cx, target.name .. " 无法切换", function()
 				cx.hosts:switch(host.id)
 			end)
@@ -1308,22 +1536,56 @@ local function connectTarget(cx: any, target: any, checked: boolean)
 	dial(cx, target, address, relayed)
 end
 
+local UDP_AUTO_BASE_MS = 30000
+local UDP_AUTO_MAX_MS = 300000
 local udpPreparing: { [string]: boolean } = {}
+local udpAutoAttempted: { [string]: number } = {}
+local udpAutoCooldown: { [string]: number } = {}
+local udpAutoLastSince: { [string]: string } = {}
 
-local function connectPreferred(cx: any, target: any)
+local function udpVerified(target: any, info: any): boolean
 	local address = target.udp_address
-	if not address then
-		connectTarget(cx, target, false)
-		return
+	if not address or not info or info.mode ~= "direct" then
+		return false
 	end
 	local endpoint = string.match(address, "@(.+)$") or address
 	local ip, port = string.match(endpoint, "^([%d.]+):(%d+)$")
 	local mapped = if ip and port then "[::ffff:" .. ip .. "]:" .. port else nil
-	local function verified(info: any): boolean
-		return info ~= nil and info.mode == "direct" and (info.path == endpoint or info.path == mapped)
+	return info.path == endpoint or info.path == mapped
+end
+
+local function resetUdpBackoff(name: string)
+	udpAutoCooldown[name] = nil
+	udpAutoAttempted[name] = nil
+end
+
+local function noteUdpFailure(name: string)
+	local prev = udpAutoCooldown[name]
+	udpAutoCooldown[name] = if prev then math.min(prev * 2, UDP_AUTO_MAX_MS) else UDP_AUTO_BASE_MS
+	udpAutoAttempted[name] = tern.now()
+end
+
+local function runPrepareUdp(name: string, done: (any, any) -> ())
+	tern.process.run({ "/usr/bin/python3", tern.plugin.dir .. "/prepare_udp.py", name }, { timeout_ms = 45000 }, done)
+end
+
+local function deferMs(ms: number, fn: (any) -> ())
+	tern.timer(ms, fn)
+end
+
+local function connectPreferred(cx: any, target: any, silent: boolean?)
+	local address = target.udp_address
+	if not address then
+		if not silent then
+			connectTarget(cx, target, false)
+		end
+		return
 	end
-	local function finish(doneCx: any, id: number): boolean
-		if not hostOp(doneCx, target.name .. " 无法切换到 UDP", function() doneCx.hosts:switch(id) end) then
+	local function verified(info: any): boolean
+		return udpVerified(target, info)
+	end
+	local function finish(doneCx: any, id: number, shouldSwitch: boolean): boolean
+		if shouldSwitch and not hostOp(doneCx, target.name .. " 无法切换到 UDP", function() doneCx.hosts:switch(id) end) then
 			return false
 		end
 		for _, other in attachedTo(doneCx, target) do
@@ -1333,67 +1595,243 @@ local function connectPreferred(cx: any, target: any)
 		end
 		return true
 	end
-	local alreadyAttached = false
 	for _, host in attachedTo(cx, target) do
-		if host.address == address then
-			alreadyAttached = true
-			if verified(view(host)) then
-				finish(cx, host.id)
-				return
+		if host.address == address and verified(view(host)) then
+			resetUdpBackoff(target.name)
+			if not silent then
+				ensureExtraTunnels(cx, target, true, false)
+				finish(cx, host.id, true)
 			end
+			return
 		end
 	end
 	if udpPreparing[target.name] then
-		cx:toast("info", "仍在检查 " .. target.name .. " 的 UDP 路径")
+		if not silent then
+			cx:toast("info", "仍在检查 " .. target.name .. " 的 UDP 路径")
+		end
 		return
 	end
 	local function fallback(currentCx: any, why: string)
 		udpPreparing[target.name] = nil
-		currentCx:toast("info", target.name .. " 的 UDP 路径未通过，改用备用连接", why)
-		connectTarget(currentCx, target, false)
+		noteUdpFailure(target.name)
+		redraw()
+		if not silent then
+			currentCx:toast("info", target.name .. " 的 UDP 路径未通过，改用备用连接", why)
+			connectTarget(currentCx, target, false)
+		end
 	end
 	udpPreparing[target.name] = true
-	cx:toast("info", "正在验证 " .. target.name .. " 的 UDP 转发", "保留现有连接，验证后才切换")
+	udpAutoAttempted[target.name] = tern.now()
+	redraw()
+	if not silent then
+		cx:toast("info", "正在验证 " .. target.name .. " 的 UDP 转发", "保留现有连接，验证后才切换")
+	end
 	local ok, failure = pcall(function()
-		tern.process.run({ "/usr/bin/python3", tern.plugin.dir .. "/prepare_udp.py", target.name }, { timeout_ms = 45000 }, function(process, readyCx)
-			if not readyCx then udpPreparing[target.name] = nil; return end
+		runPrepareUdp(target.name, function(process, readyCx)
+			if not readyCx then
+				udpPreparing[target.name] = nil
+				return
+			end
 			if process.status ~= 0 then
 				fallback(readyCx, string.sub(process.stderr or "", 1, 700))
 				return
 			end
-			readyCx.hosts:add(address):next(function(added, err, addedCx)
-				if not addedCx then udpPreparing[target.name] = nil; return end
-				if not added or err then
-					fallback(addedCx, tostring(err or "没有返回主机"))
+			updateHosts(readyCx)
+			local focused = readyCx.session:focused()
+			local focusedHost = if focused then paneHosts[focused] else nil
+			local wasOnTarget = focusedHost ~= nil and type(focusedHost.address) == "string" and sameTarget(focusedHost.address, target)
+			local staleSameAddr: any = nil
+			for _, host in attachedTo(readyCx, target) do
+				if host.address == address then
+					if verified(view(host)) then
+						udpPreparing[target.name] = nil
+						resetUdpBackoff(target.name)
+						redraw()
+						if not silent then
+							ensureExtraTunnels(readyCx, target, true, false)
+							finish(readyCx, host.id, true)
+						end
+						return
+					end
+					staleSameAddr = host
+				end
+			end
+			local staleSince: string? = nil
+			local disconnectedStale = false
+			local function dialUdp(dialCx: any)
+				if not dialCx then
+					udpPreparing[target.name] = nil
 					return
 				end
-				awaitWay(added.id, 5, function(info, doneCx)
-					udpPreparing[target.name] = nil
-					if verified(info) and finish(doneCx, added.id) then
-						doneCx:toast("success", target.name .. " · UDP转发", "SSH 隧道仍可用作备用")
-					else
-						if not alreadyAttached and added.address == address then
-							hostOp(doneCx, target.name .. " 无法收起未验证的连接", function() doneCx.hosts:disconnect(added.id) end)
-						end
-						fallback(doneCx, "新连接未确认走指定的 UDP 地址")
+				dialCx.hosts:add(address):next(function(added, err, addedCx)
+					if not addedCx then
+						udpPreparing[target.name] = nil
+						return
 					end
+					if not added or err then
+						if disconnectedStale and #attachedTo(addedCx, target) == 0 then
+							pcall(function() addedCx.hosts:add(target.address) end)
+						end
+						fallback(addedCx, tostring(err or "没有返回主机"))
+						return
+					end
+					awaitWay(added.id, 5, function(info, doneCx)
+						udpPreparing[target.name] = nil
+						if verified(info) and finish(doneCx, added.id, not silent or wasOnTarget) then
+							resetUdpBackoff(target.name)
+							ensureExtraTunnels(doneCx, target, true, false)
+							redraw()
+							doneCx:toast("success", target.name .. " · UDP转发", if silent then "已自动切回 UDP（SSH 隧道仍保留备用）" else "SSH 隧道仍可用作备用")
+						else
+							noteUdpFailure(target.name)
+							redraw()
+							if not disconnectedStale and added.address == address then
+								hostOp(doneCx, target.name .. " 无法收起未验证的连接", function() doneCx.hosts:disconnect(added.id) end)
+							elseif disconnectedStale and wasOnTarget then
+								pcall(function() doneCx.hosts:switch(added.id) end)
+							end
+							if not silent then
+								doneCx:toast("info", target.name .. " 的 UDP 路径未通过，改用备用连接", "新连接未确认走指定的 UDP 地址")
+								connectTarget(doneCx, target, false)
+							end
+						end
+					end, staleSince)
 				end)
-			end)
+			end
+			if staleSameAddr then
+				local oldInfo = view(staleSameAddr)
+				staleSince = if type(oldInfo.since) == "string" then oldInfo.since else nil
+				local label = logLabel(staleSameAddr)
+				if label then
+					if labels then labels[label] = nil end
+					if reading and reading.labels then reading.labels[label] = nil end
+				end
+				-- `hosts:add` reuses an existing attachment without redialing, even if it fell back to SSH/relay.
+				-- Now that prepare_udp.py has verified the UDP endpoint, drop the stale attachment so Tern redials UDP.
+				disconnectedStale = hostOp(readyCx, target.name .. " 无法重置旧连接", function()
+					readyCx.hosts:disconnect(staleSameAddr.id)
+				end)
+				if disconnectedStale then
+					deferMs(250, dialUdp)
+					return
+				end
+			end
+			dialUdp(readyCx)
 		end)
 	end)
-	if not ok then fallback(cx, tostring(failure)) end
+	if not ok then
+		fallback(cx, tostring(failure))
+	end
+end
+
+autoUpgradeUdp = function(cx: any)
+	if not reading or reading.reason then
+		return
+	end
+	local now = tern.now()
+	for _, target in TUNNEL_HOSTS do
+		if not target.udp_address then
+			continue
+		end
+		local hasDirect = false
+		local fallbackHost: any = nil
+		local fallbackInfo: any = nil
+		for _, host in attachedTo(cx, target) do
+			if host.state == "connected" then
+				local info = view(host)
+				if udpVerified(target, info) then
+					hasDirect = true
+					break
+				elseif info.mode == "ssh" or info.mode == "relay" then
+					fallbackHost = host
+					fallbackInfo = info
+				end
+			end
+		end
+		if hasDirect then
+			resetUdpBackoff(target.name)
+			udpAutoLastSince[target.name] = nil
+		elseif fallbackHost and fallbackInfo and not udpPreparing[target.name] then
+			local since = if type(fallbackInfo.since) == "string" then fallbackInfo.since else ""
+			if since ~= "" and udpAutoLastSince[target.name] ~= since then
+				udpAutoLastSince[target.name] = since
+				resetUdpBackoff(target.name)
+			end
+			local cooldown = udpAutoCooldown[target.name] or 0
+			if now - (udpAutoAttempted[target.name] or -math.huge) >= cooldown then
+				connectPreferred(cx, target, true)
+			end
+		end
+	end
+end
+
+local CONNECT_MOUNT_ID = "connect-picker"
+local connectModalOpen = false
+local connectChoices: { any } = {}
+
+local function closeConnectOverlay()
+	if not connectModalOpen then
+		connectChoices = {}
+		return
+	end
+	connectModalOpen = false
+	connectChoices = {}
+	pcall(tern.ui.unmount, CONNECT_MOUNT_ID)
+end
+
+local function applyHostChoice(currentCx: any, choice: any)
+	if not currentCx or not choice then
+		return
+	end
+	if choice.host_id then
+		hostOp(currentCx, "无法切换到本机", function()
+			currentCx.hosts:switch(choice.host_id)
+		end)
+		return
+	end
+	local target = nil
+	for _, candidate in TUNNEL_HOSTS do
+		if candidate.name == choice.target_name then
+			target = candidate
+		end
+	end
+	if not target then
+		return
+	end
+	-- Decide on a fresh reading, not the list's snapshot.
+	afterReading(function(freshCx)
+		if freshCx then
+			connectPreferred(freshCx, target)
+		end
+	end)
 end
 
 tern.command({
 	id = "connect",
 	title = "连接主机（本机 / 已配置远端）",
 	run = function(cx)
+		if connectModalOpen then
+			closeConnectOverlay()
+			return
+		end
 		local current = cx.hosts:current()
 		updateHosts(cx)
-		local items = {}
+		local items: { any } = {}
+		local uiItems: { any } = {}
 		for _, host in hosts do
 			if host.kind == "local" then
-				table.insert(items, { label = "本机", detail = "本地 · 选择后切换", group = "主机", host_id = host.id, current = host.id == current.id })
+				local isCurrent = host.id == current.id
+				local idx = #items + 1
+				table.insert(items, { label = "本机", detail = "本地 · 选择后切换", group = "主机", host_id = host.id, current = isCurrent })
+				table.insert(uiItems, {
+					index = idx,
+					label = "本机",
+					detail = "本地 · 选择后切换",
+					badge = "本地",
+					tone = "ok",
+					action = if isCurrent then "当前" else "切换",
+					current = isCurrent,
+				})
 			end
 		end
 		for _, target in TUNNEL_HOSTS do
@@ -1416,8 +1854,64 @@ tern.command({
 				elseif pending then view(pending).label .. (if pending.state == "failed" then " · 选择后重连" else " · 选择后切换")
 				elseif target.tunnel then "未连接 · 选择后检查隧道并连接"
 				else "未连接 · 选择后直连"
+			local badge = if connected then brief(view(connected))
+				elseif relayed then "中继 · " .. latency(relayed)
+				elseif pending then view(pending).label
+				else "未连接"
+			local tone = if connected then "ok"
+				elseif relayed then "warn"
+				elseif pending then (if pending.state == "failed" then "error" else "warn")
+				else "muted"
+			local actionLabel = if isCurrent then "当前"
+				elseif connected then "切换"
+				elseif relayed then "切换直连"
+				elseif pending and pending.state == "failed" then "重连"
+				elseif pending then "切换"
+				else "连接"
 			-- Way and RTT first: the picker cuts the dim detail off at the row's end.
+			local idx = #items + 1
 			table.insert(items, { label = target.name, detail = state .. " · " .. target.detail, group = "主机", target_name = target.name, current = isCurrent })
+			table.insert(uiItems, {
+				index = idx,
+				label = target.name,
+				detail = state .. " · " .. target.detail,
+				badge = badge,
+				tone = tone,
+				action = actionLabel,
+				current = isCurrent,
+			})
+		end
+		if tern.ui and tern.ui.mount then
+			connectChoices = items
+			local okMount = pcall(tern.ui.mount, CONNECT_MOUNT_ID, {
+				ui = "connect",
+				slot = "overlay.modal",
+				model = { items = uiItems },
+				event = function(ev: any, eventCx: any)
+					if type(ev) ~= "table" then
+						return
+					end
+					if ev.key == "close" then
+						closeConnectOverlay()
+						return
+					end
+					if ev.key == "pick" then
+						local idx = tonumber(ev.value)
+						local choice = if idx then connectChoices[idx] else nil
+						closeConnectOverlay()
+						applyHostChoice(eventCx, choice)
+					end
+				end,
+				closed = function(_reason: string, _failErr: string?)
+					connectModalOpen = false
+					connectChoices = {}
+				end,
+			})
+			if okMount then
+				connectModalOpen = true
+				return
+			end
+			connectChoices = {}
 		end
 		cx:pick({ items = items, placeholder = "选择主机…", action = "切换" }):next(function(choice, err, currentCx)
 			if not currentCx then
@@ -1427,30 +1921,231 @@ tern.command({
 				currentCx:toast("error", "连接主机失败", err)
 				return
 			end
-			if not choice then
+			applyHostChoice(currentCx, choice)
+		end)
+	end,
+})
+
+local FAILOVER_SCRIPT = tern.plugin.dir .. "/failover_host.py"
+local FAILOVER_TIMEOUT_MS = 130000
+local failoverBusy: { [string]: boolean } = {}
+local snapshotBusy: { [string]: boolean } = {}
+
+local function failoverTargets(): { any }
+	local out: { any } = {}
+	for _, target in TUNNEL_HOSTS do
+		if type(target.failover) == "table" then
+			table.insert(out, target)
+		end
+	end
+	return out
+end
+
+local function runFailover(cx: any, target: any, sshSpec: string)
+	if failoverBusy[target.name] then
+		cx:toast("info", "正在切机恢复 " .. target.name, "请等待上一次切机操作完成")
+		return
+	end
+	failoverBusy[target.name] = true
+	cx:toast("info", "正在切机恢复 " .. target.name, "目标 " .. sshSpec .. "；启动远端服务并从 NFS 快照恢复，通常需 10–30 秒")
+	local oldAttachments = attachedTo(cx, target)
+	local oldAddress = target.address
+	tern.process.run(
+		{ "/usr/bin/python3", FAILOVER_SCRIPT, "failover", target.name, sshSpec },
+		{ timeout_ms = FAILOVER_TIMEOUT_MS },
+		function(result, doneCx)
+			failoverBusy[target.name] = nil
+			if not doneCx then
 				return
 			end
-			if choice.host_id then
-				hostOp(currentCx, "无法切换到本机", function()
-					currentCx.hosts:switch(choice.host_id)
+			if result.timed_out then
+				doneCx:toast("error", target.name .. " 切机恢复超时", "请检查目标容器网络与日志后重试")
+				return
+			end
+			if result.status ~= 0 then
+				local detail = string.sub((result.stderr or "") .. (result.stdout or ""), 1, 900)
+				doneCx:toast("error", target.name .. " 切机恢复失败", detail)
+				return
+			end
+			local okDecode, payload = pcall(tern.json.decode, result.stdout or "")
+			if not okDecode or type(payload) ~= "table" or type(payload.address) ~= "string" or payload.address == "" then
+				doneCx:toast("error", target.name .. " 切机返回异常", string.sub(result.stdout or "", 1, 500))
+				return
+			end
+			target.address = payload.address
+			if type(payload.ip) == "string" and payload.ip ~= "" then
+				target.alias = payload.ip
+			end
+			if type(payload.port) == "string" and payload.port ~= "" then
+				target.port = payload.port
+			end
+			if type(payload.endpoint) == "string" and payload.endpoint ~= "" then
+				target.endpoint = payload.endpoint
+			end
+			local oldFollower = memoryFollowers[target.name]
+			if oldFollower then
+				memoryFollowers[target.name] = nil
+				pcall(function()
+					oldFollower.child:kill("kill")
 				end)
-				return
 			end
-			local target = nil
-			for _, candidate in TUNNEL_HOSTS do
-				if candidate.name == choice.target_name then
-					target = candidate
+			memoryReadings[target.name] = nil
+			memoryAttempted[target.name] = nil
+			local summary = if type(payload.summary) == "string" and payload.summary ~= "" then payload.summary else ("已恢复到 " .. payload.address)
+			doneCx.hosts:add(payload.address):next(function(added, addErr, addedCx)
+				if not addedCx then
+					return
 				end
+				if addErr or not added then
+					addedCx:toast("info", target.name .. " 已切机恢复，请手动连接", payload.address .. "\n" .. tostring(addErr or summary))
+					return
+				end
+				hostOp(addedCx, target.name .. " 无法切换到新主机", function()
+					addedCx.hosts:switch(added.id)
+				end)
+				if oldAddress ~= payload.address then
+					for _, old in oldAttachments do
+						if old.id ~= added.id and old.state ~= "connected" then
+							pcall(function()
+								addedCx.hosts:disconnect(old.id)
+							end)
+						end
+					end
+				end
+				addedCx:toast("success", target.name .. " 切机恢复完成", summary .. "\n" .. payload.address)
+				probe(true)
+			end)
+		end
+	)
+end
+
+local function pickFailoverDestination(cx: any, target: any)
+	local items: { any } = {}
+	local candidates = if type(target.failover) == "table" and type(target.failover.candidates) == "table"
+		then target.failover.candidates
+		else {}
+	for _, cand in candidates do
+		if type(cand) == "table" and type(cand.ssh) == "string" and cand.ssh ~= "" then
+			local label = if type(cand.label) == "string" and cand.label ~= "" then cand.label else cand.ssh
+			local detail = if type(cand.detail) == "string" and cand.detail ~= "" then cand.detail else cand.ssh
+			table.insert(items, { label = label, detail = detail, group = "备用容器", ssh = cand.ssh })
+		end
+	end
+	table.insert(items, { label = "输入其他 SSH 地址…", detail = "例如 ssh://user@host:port 或 ~/.ssh/config 别名", group = "自定义", custom = true })
+	cx:pick({ items = items, placeholder = "选择 " .. target.name .. " 切机目标容器…", action = "切机恢复" }):next(function(choice, err, nextCx)
+		if not nextCx or err or not choice then
+			if nextCx and err then
+				nextCx:toast("error", "选择切机目标失败", tostring(err))
 			end
-			if not target then
-				return
-			end
-			-- Decide on a fresh reading, not the list's snapshot.
-			afterReading(function(freshCx)
-				if freshCx then
-					connectPreferred(freshCx, target)
+			return
+		end
+		if choice.custom then
+			nextCx:prompt({ placeholder = "ssh://user@host:port 或 SSH 别名", action = "切机恢复" }):next(function(text, promptErr, promptCx)
+				if not promptCx or promptErr then
+					return
+				end
+				local trimmed = if type(text) == "string" then string.match(text, "^%s*(.-)%s*$") else ""
+				if trimmed and trimmed ~= "" then
+					runFailover(promptCx, target, trimmed)
 				end
 			end)
+			return
+		end
+		if type(choice.ssh) == "string" and choice.ssh ~= "" then
+			runFailover(nextCx, target, choice.ssh)
+		end
+	end)
+end
+
+local function runSnapshotSave(cx: any, target: any)
+	if snapshotBusy[target.name] then
+		cx:toast("info", "正在保存 " .. target.name .. " 会话快照", "请等待上一次操作完成")
+		return
+	end
+	snapshotBusy[target.name] = true
+	cx:toast("info", "正在保存 " .. target.name .. " 会话快照", "写入共享 NFS")
+	tern.process.run(
+		{ "/usr/bin/python3", FAILOVER_SCRIPT, "snapshot", target.name },
+		{ timeout_ms = 30000 },
+		function(result, doneCx)
+			snapshotBusy[target.name] = nil
+			if not doneCx then
+				return
+			end
+			if result.timed_out then
+				doneCx:toast("error", target.name .. " 快照保存超时", "请检查远端 SSH 连通性")
+				return
+			end
+			if result.status ~= 0 then
+				doneCx:toast("error", target.name .. " 快照保存失败", string.sub((result.stderr or "") .. (result.stdout or ""), 1, 800))
+				return
+			end
+			local okDecode, payload = pcall(tern.json.decode, result.stdout or "")
+			local detail = if okDecode and type(payload) == "table" and type(payload.summary) == "string"
+				then payload.summary
+				else string.sub(result.stdout or "", 1, 500)
+			doneCx:toast("success", target.name .. " 会话快照已保存", detail)
+		end
+	)
+end
+
+tern.command({
+	id = "failover",
+	title = "切机恢复会话（从 NFS 快照）",
+	run = function(cx)
+		local targets = failoverTargets()
+		if #targets == 0 then
+			cx:toast("info", "尚未配置切机恢复", "请在 " .. HOST_CONFIG_PATH .. " 中为主机添加 failover 配置")
+			return
+		end
+		if #targets == 1 then
+			pickFailoverDestination(cx, targets[1])
+			return
+		end
+		local items: { any } = {}
+		for _, t in targets do
+			table.insert(items, { label = t.name, detail = t.address, group = "主机", target = t })
+		end
+		cx:pick({ items = items, placeholder = "选择要切机恢复的主机…", action = "下一步" }):next(function(choice, err, nextCx)
+			if nextCx and not err and choice and choice.target then
+				pickFailoverDestination(nextCx, choice.target)
+			end
+		end)
+	end,
+})
+
+tern.command({
+	id = "snapshot-save",
+	title = "立即保存会话快照（NFS）",
+	run = function(cx)
+		local targets = failoverTargets()
+		if #targets == 0 then
+			cx:toast("info", "尚未配置会话快照", "请在 " .. HOST_CONFIG_PATH .. " 中为主机添加 failover 配置")
+			return
+		end
+		updateHosts(cx)
+		local focused = cx.session:focused()
+		local host = if focused then paneHosts[focused] else nil
+		if host and type(host.address) == "string" then
+			for _, t in targets do
+				if sameTarget(host.address, t) then
+					runSnapshotSave(cx, t)
+					return
+				end
+			end
+		end
+		if #targets == 1 then
+			runSnapshotSave(cx, targets[1])
+			return
+		end
+		local items: { any } = {}
+		for _, t in targets do
+			table.insert(items, { label = t.name, detail = t.address, group = "主机", target = t })
+		end
+		cx:pick({ items = items, placeholder = "选择要保存快照的主机…", action = "保存快照" }):next(function(choice, err, nextCx)
+			if nextCx and not err and choice and choice.target then
+				runSnapshotSave(nextCx, choice.target)
+			end
 		end)
 	end,
 })
@@ -1467,9 +2162,9 @@ end)
 -- the standalone host-latency widget, it hides on local panes and keeps a
 -- 10-minute RTT history.
 tern.chrome.widget("rtt", {
-	name = "延迟",
+	name = "连接方式",
 	icon = "gauge",
-	description = "当前 pane 的 Tern 连接 RTT；保留 10 分钟曲线，点击切换主机",
+	description = "当前 pane 的连接方式（直连 / SSH隧道 / 中继）与 RTT；保留 10 分钟曲线，悬停查看，点击固定卡片",
 	styles = { "text", "graph", "bar", "ring" },
 	render = function(pane)
 		if not pane then
@@ -1480,36 +2175,66 @@ tern.chrome.widget("rtt", {
 			return nil
 		end
 		local info = view(host)
-		local text, tone = "…", "muted"
+		local rttText = if type(host.rtt_ms) == "number" then string.format("%.0fms", host.rtt_ms) else nil
+		local rttTone = if type(host.rtt_ms) ~= "number" then "muted"
+			elseif host.rtt_ms < 300 then "success"
+			elseif host.rtt_ms < 600 then "warn"
+			else "error"
+		local shortWay = if info.label == "SSH隧道" then "SSH"
+			elseif info.label == "本地转发" then "转发"
+			elseif info.label == "UDP直连" or info.label == "UDP转发" then "UDP"
+			elseif info.label == "路径未知" then "未知"
+			else info.label
+		local text, tone = shortWay, "muted"
 		if host.state ~= "connected" then
-			text, tone = info.label, "warn"
-		elseif type(host.rtt_ms) == "number" then
-			text = latency(host)
-			tone = if host.rtt_ms < 150 then "success" elseif host.rtt_ms < 300 then "warn" else "error"
+			text = info.label
+			tone = if host.state == "failed" then "error" else "warn"
+		else
+			text = if rttText then (shortWay .. " " .. rttText) else shortWay
+			if info.mode == "relay" then
+				tone = if rttTone == "error" then "error" else "warn"
+			elseif rttText then
+				tone = rttTone
+			elseif info.mode == "unknown" then
+				tone = "warn"
+			else
+				tone = "muted"
+			end
 		end
 		local key = rttKey(host)
 		local record = if key then rttSamples[key] else nil
 		local card: { any } = {
-			{ id = "host", label = "Host", text = displayName(host) },
+			{ id = "host", label = "主机", text = displayName(host) },
 		}
 		if host.state ~= "connected" then
-			table.insert(card, { id = "state", label = "State", text = info.label, tone = "warn" })
-		elseif type(host.rtt_ms) == "number" then
-			table.insert(card, { id = "rtt", label = "RTT", text = text, tone = if tone == "success" then "ok" else tone })
+			table.insert(card, {
+				id = "refresh",
+				label = "状态",
+				text = info.label,
+				tone = if host.state == "failed" then "error" else "warn",
+				actions = { { id = "refresh", label = "刷新" } },
+			})
 		else
-			table.insert(card, { id = "rtt", label = "RTT", text = "measuring…", tone = "muted" })
+			local wayTone = if info.mode == "direct" then "ok"
+				elseif info.mode == "ssh" then "ok"
+				else "warn"
+			local udpTarget = udpTargetFor(host)
+			local wayActions = if udpTarget and info.mode ~= "direct"
+				then { { id = "switch-udp", label = if udpPreparing[udpTarget.name] then "切换中…" else "切 UDP" } }
+				else nil
+			table.insert(card, { id = "way", label = "方式", text = info.label, tone = wayTone, actions = wayActions })
+			table.insert(card, {
+				id = "refresh",
+				label = "延迟",
+				text = rttText or "测量中",
+				tone = if not rttText then "muted" elseif rttTone == "success" then "ok" else rttTone,
+				actions = { { id = "refresh", label = "刷新" } },
+			})
 		end
-		table.insert(card, {
-			id = "refresh",
-			text = "Tern RTT · 10 s refresh",
-			tone = "muted",
-			actions = { { id = "refresh", label = "Refresh" } },
-		})
 		return {
 			text = text,
 			tone = tone,
 			card = card,
-			command = "plugin.connection-status.connect",
 			value = if type(host.rtt_ms) == "number" then math.clamp(host.rtt_ms / RTT_MAX_MS, 0, 1) else nil,
 			series = if record then record.samples else nil,
 		}
@@ -1521,6 +2246,11 @@ tern.css("memory-colors", [[
 .wg[data-widget='connection-status/memory'][data-tone='ok'] { --wg-fill: var(--ok); }
 .wg[data-widget='connection-status/memory'][data-tone='warn'] { --wg-fill: var(--warn); }
 .wg[data-widget='connection-status/memory'][data-tone='error'] { --wg-fill: var(--bad); }
+.wg[data-widget='connection-status/rtt'][data-tone='success'] { --wg-fill: var(--ok); }
+.wg[data-widget='connection-status/rtt'][data-tone='warn'] { --wg-fill: var(--warn); }
+.wg[data-widget='connection-status/rtt'][data-tone='warn'] :is(.wg-ico, .wg-v) { color: var(--warn-ink, var(--warn)); }
+.wg[data-widget='connection-status/rtt'][data-tone='error'] { --wg-fill: var(--bad); }
+.wg[data-widget='connection-status/rtt'][data-tone='error'] :is(.wg-ico, .wg-v) { color: var(--bad-ink, var(--bad)); }
 ]])
 
 tern.chrome.widget("memory", {
@@ -1542,7 +2272,7 @@ tern.chrome.widget("memory", {
 				elseif sample.ratio >= 0.7 then "warn"
 				else "ok",
 			card = if sample then sample.card else nil,
-			title = if sample then nil else memoryText(displayName(host), "未知主机") .. "\n● 未知\n内存不可用",
+			title = if sample then nil else memoryText(displayName(host), "未知主机") .. "\n● 未知\n" .. memoryUnavailable(host),
 		}
 	end,
 })
@@ -1551,9 +2281,20 @@ tern.chrome.widget("memory", {
 -- opens Tern's own Task Manager block. Rebuild the card before refreshing so
 -- a pinned or hovered card shows the new row set immediately.
 tern.on("widget_action", function(event, cx)
+	if event.widget == "rtt" and event.row == "way" and event.act == "switch-udp" then
+		updateHosts(cx)
+		local focused = cx.session:focused()
+		local host = if focused then paneHosts[focused] else nil
+		local target = udpTargetFor(host)
+		if target then
+			connectPreferred(cx, target, false)
+		end
+		return true
+	end
 	if event.widget == "rtt" and event.row == "refresh" and event.act == "refresh" then
 		updateHosts(cx)
 		sampleRtt(tern.now())
+		probe(true)
 		redraw()
 		return true
 	end
@@ -1589,5 +2330,13 @@ for _, event in { "focus", "pane_created", "pane_closed", "tab_created", "tab_cl
 end
 tern.on("window_start", function(cx)
 	refresh(cx)
+end)
+tern.on("unload", function()
+	-- A follower would end by itself when its input closes; ending it here frees its SSH session at once.
+	for _, follower in memoryFollowers do
+		pcall(function()
+			follower.child:kill()
+		end)
+	end
 end)
 tern.timer(0, tick)

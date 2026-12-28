@@ -27,8 +27,8 @@ class RttWidgetTests(unittest.TestCase):
             (root / "crates/tern/goldens").mkdir(parents=True)
             fixture = root / "crates/plugins/fixtures/connection-status"
             fixture.mkdir(parents=True)
-            shutil.copyfile(SOURCE / "plugin.toml", fixture / "plugin.toml")
-            shutil.copyfile(SOURCE / "memory_probe.py", fixture / "memory_probe.py")
+            for name in ("plugin.toml", "connect_ui.luau", "connect.css", "memory_probe.py"):
+                shutil.copyfile(SOURCE / name, fixture / name)
             (root / "hosts.json").write_text(json.dumps({"hosts": []}))
             window_source = (SOURCE / "window.luau").read_text()
             self.assertTrue(window_source.startswith("--!strict"))
@@ -58,10 +58,10 @@ tern.command({id="fixture-rtt",title="Remote RTT fixture",run=function(cx)
     refresh(cx)
 end})
 tern.command({id="fixture-rtt-bump",title="Change RTT",run=function()
-    if __rtt_host then __rtt_host.rtt_ms = 250 end
+    if __rtt_host then __rtt_host.rtt_ms = 350 end
 end})
 tern.command({id="fixture-rtt-bump-error",title="Change RTT past warning",run=function()
-    if __rtt_host then __rtt_host.rtt_ms = 350 end
+    if __rtt_host then __rtt_host.rtt_ms = 650 end
 end})
 tern.command({id="fixture-rtt-local",title="Local RTT fixture",run=function(cx)
     __rtt_host = { id=4243, kind="local", state="connected", name="fixture-local", address="" }
@@ -127,10 +127,10 @@ end})
                 try:
                     wait_for(socket.exists)
                     ctl("size", "480", "850")
-                    ctl("plugins", "fixtures")
+                    ctl("plugins", "load", str(fixture))
                     ctl("widgets", "set", "connection-status/rtt@graph")
                     command("fixture-rtt")
-                    wait_for(lambda: "95 ms" in str(ctl("tree", widget)))
+                    wait_for(lambda: "95ms" in str(ctl("tree", widget)))
                     self.assertEqual(ctl("tree", widget + "[data-tone='success']")["count"], 1)
 
                     # A local pane hides the widget, matching the standalone one.
@@ -139,42 +139,41 @@ end})
                     command("fixture-rtt")
                     wait_for(lambda: ctl("tree", widget)["count"] == 1)
 
-                    # Card rows: Host / RTT / refresh hint + button.
+                    # Card rows: 主机 / 方式 / 延迟 (+ 刷新 button).
                     ctl("hover", widget)
                     wait_for(lambda: ctl("tree", card)["count"] == 1)
                     self.assertEqual(ctl("tree", card + " .wgc-plugin-row")["count"], 3)
                     keys = texts(card + " .wgc-k")
                     values = texts(card + " .wgc-v")
                     buttons = texts(card + " .wgc-btn")
-                    for expected in ("Host", "RTT"):
+                    for expected in ("主机", "方式", "延迟"):
                         self.assertTrue(any(expected in value for value in keys), (expected, keys))
                     self.assertIn("fixture-remote", values)
-                    self.assertIn("95 ms", values)
-                    self.assertTrue(any("Tern RTT · 10 s refresh" in value for value in values), values)
-                    self.assertEqual(buttons, ["Refresh"])
+                    self.assertIn("95ms", values)
+                    self.assertEqual(buttons, ["刷新"])
                     self.assertEqual(ctl("tree", card + " .wgc-plugin-row[data-tone='ok']")["count"], 1)
 
-                    # History: the first sample is 95/300; forcing the 10 s
+                    # History: the first sample is 95/600; forcing the 10 s
                     # interval adds a second one.
                     command("fixture-rtt-stats")
                     stats = json.loads((root / "stats.json").read_text())
                     self.assertEqual(stats["count"], 1)
-                    self.assertAlmostEqual(stats["series"][0], 95 / 300, places=3)
+                    self.assertAlmostEqual(stats["series"][0], 95 / 600, places=3)
                     command("fixture-rtt-sample")
                     command("fixture-rtt-stats")
                     stats = json.loads((root / "stats.json").read_text())
                     self.assertEqual(stats["count"], 2)
 
                     # The card's Refresh re-reads hosts and redraws in place;
-                    # 250 ms is the warn band and 350 ms crosses into error.
+                    # 350 ms is the warn band and 650 ms crosses into error.
                     command("fixture-rtt-bump")
                     ctl("click", card + " .wgc-plugin-row:nth-child(3) .wgc-btn")
-                    wait_for(lambda: "250 ms" in str(ctl("tree", card)))
+                    wait_for(lambda: "350ms" in str(ctl("tree", card)))
                     self.assertEqual(ctl("tree", widget + "[data-tone='warn']")["count"], 1)
-                    self.assertEqual(ctl("tree", card + " .wgc-plugin-row[data-tone='warn']")["count"], 1)
+                    self.assertEqual(ctl("tree", card + " .wgc-plugin-row[data-tone='warn']")["count"], 2)
                     command("fixture-rtt-bump-error")
                     ctl("click", card + " .wgc-plugin-row:nth-child(3) .wgc-btn")
-                    wait_for(lambda: "350 ms" in str(ctl("tree", card)))
+                    wait_for(lambda: "650ms" in str(ctl("tree", card)))
                     self.assertEqual(ctl("tree", widget + "[data-tone='error']")["count"], 1)
                     self.assertEqual(ctl("tree", card)["count"], 1)
                 finally:

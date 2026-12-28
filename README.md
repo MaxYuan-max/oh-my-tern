@@ -7,9 +7,9 @@ Tern plugins, each one a directory with its own `plugin.toml`.
 | Plugin | What it does |
 | --- | --- |
 | [connection-status](./connection-status) | How each remote pane is connected (SSH-framed UDP tunnel, direct UDP or relay) with a latency widget (text/graph/bar/ring, 10-minute history), plus a memory widget and card that follow the native one. Hosts come from a local `hosts.json` |
-| [agent-hud](./agent-hud) | A floating **Agents** panel like Tern's native HUD: state, elapsed time and location for every agent, with a row click that focuses its pane and a New agent button |
-| [hints](./hints) | Extract paths, links and resume commands (`pi --session`, `claude --resume`, `codex resume`) from the focused pane, newest first |
-| [smart-split](./smart-split) | Split the focused pane using real terminal cols/rows and split-tree awareness, keeping readable dimensions and auto-equalizing same-axis stacks and remaining panes on close |
+| [agent-hud](./agent-hud) | A persistent floating **Agents** panel (`overlay.panel`, Tern 1.0.2+): state, elapsed time and location for every agent across tabs, with a row click that focuses its pane and a New agent button |
+| [hints](./hints) | Kitty-style in-place terminal hints (`overlay.modal`): paints single-key home-row badges (`a`, `s`, `d`…) directly over paths, links and resume commands (`pi --session`, `claude --resume`, `codex resume`) to copy, write-to-terminal or open/run, with `/` switching to a searchable list modal |
+| [smart-split](./smart-split) | Split the focused pane using real terminal cols/rows and split-tree awareness to keep readable dimensions (pairs with Tern's native `balance_splits`) |
 
 ## Install
 
