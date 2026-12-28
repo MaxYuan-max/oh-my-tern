@@ -252,7 +252,7 @@ local function valid_relative_slashes(base)
 end
 
 local function parse_path_candidate(raw)
-	-- Reject ellipsized/truncated paths like `/home/scratch.user_gpu/...` or `claude-...`
+	-- Reject ellipsized/truncated paths like `/home/work/project/...` or `claude-...`
 	-- before stripping trailing punctuation, so they never turn into a parent directory.
 	if string.find(raw, "...", 1, true) then
 		return nil
@@ -388,6 +388,228 @@ local function scan_paths(line, spans, out)
 	end
 end
 
+-- Terminal cell width following Kitty / Unicode East Asian Width rules:
+-- 0 for controls, combining marks, format/ZWJ and variation selectors;
+-- 2 for East Asian wide/fullwidth and emoji presentation;
+-- 1 for everything else (including Box Drawing, Powerline & Nerd Font PUA U+E000..U+F8FF and U+F0000..U+FFFFD).
+local function cp_width(cp)
+	if cp < 0x20 or (cp >= 0x7F and cp < 0xA0) then
+		return 0
+	end
+	if cp < 0x300 then
+		if cp == 0xAD then
+			return 0
+		end
+		return 1
+	end
+	-- Combining marks, format chars, variation selectors
+	if (cp >= 0x0300 and cp <= 0x036F)
+		or (cp >= 0x1160 and cp <= 0x11FF)
+		or (cp >= 0x1AB0 and cp <= 0x1AFF)
+		or (cp >= 0x1DC0 and cp <= 0x1DFF)
+		or (cp >= 0x200B and cp <= 0x200F)
+		or (cp >= 0x202A and cp <= 0x202E)
+		or (cp >= 0x2060 and cp <= 0x206F)
+		or (cp >= 0x20D0 and cp <= 0x20FF)
+		or (cp >= 0xFE00 and cp <= 0xFE0F)
+		or (cp >= 0xFE20 and cp <= 0xFE2F)
+		or cp == 0xFEFF
+		or (cp >= 0xE0100 and cp <= 0xE01EF)
+	then
+		return 0
+	end
+	-- East Asian Wide / Fullwidth
+	if (cp >= 0x1100 and cp <= 0x115F)
+		or cp == 0x2329 or cp == 0x232A
+		or (cp >= 0x2E80 and cp <= 0x303E)
+		or (cp >= 0x3040 and cp <= 0xA4CF)
+		or (cp >= 0xA960 and cp <= 0xA97F)
+		or (cp >= 0xAC00 and cp <= 0xD7A3)
+		or (cp >= 0xF900 and cp <= 0xFAFF)
+		or (cp >= 0xFE10 and cp <= 0xFE19)
+		or (cp >= 0xFE30 and cp <= 0xFE6F)
+		or (cp >= 0xFF01 and cp <= 0xFF60)
+		or (cp >= 0xFFE0 and cp <= 0xFFE6)
+		or (cp >= 0x20000 and cp <= 0x3FFFD)
+	then
+		return 2
+	end
+	-- Emoji presentation & Regional Indicators (explicitly excludes PUA U+E000..U+F8FF & U+F0000..U+10FFFF)
+	if (cp >= 0x1F1E6 and cp <= 0x1F1FF)
+		or (cp >= 0x1F300 and cp <= 0x1FAFF)
+		or cp == 0x231A or cp == 0x231B
+		or (cp >= 0x23E9 and cp <= 0x23EC)
+		or cp == 0x23F0 or cp == 0x23F3
+		or cp == 0x25FD or cp == 0x25FE
+		or cp == 0x2614 or cp == 0x2615
+		or (cp >= 0x2648 and cp <= 0x2653)
+		or cp == 0x267F or cp == 0x2693 or cp == 0x26A1
+		or cp == 0x26AA or cp == 0x26AB
+		or cp == 0x26BD or cp == 0x26BE
+		or cp == 0x26C4 or cp == 0x26C5
+		or cp == 0x26CE or cp == 0x26D4 or cp == 0x26EA
+		or cp == 0x26F2 or cp == 0x26F3 or cp == 0x26F5 or cp == 0x26FA or cp == 0x26FD
+		or cp == 0x2705 or cp == 0x270A or cp == 0x270B or cp == 0x2728
+		or cp == 0x274C or cp == 0x274E
+		or (cp >= 0x2753 and cp <= 0x2755) or cp == 0x2757
+		or (cp >= 0x2795 and cp <= 0x2797)
+		or cp == 0x27B0 or cp == 0x27BF
+		or cp == 0x2B1B or cp == 0x2B1C or cp == 0x2B50 or cp == 0x2B55
+	then
+		return 2
+	end
+	return 1
+end
+
+local function decode_utf8(s, i)
+	local b = string.byte(s, i)
+	if not b then
+		return 0, i + 1
+	end
+	if b < 0x80 then
+		return b, i + 1
+	elseif b >= 0xC0 and b < 0xE0 then
+		local b2 = string.byte(s, i + 1) or 0x80
+		return (b - 0xC0) * 64 + (b2 - 0x80), i + 2
+	elseif b >= 0xE0 and b < 0xF0 then
+		local b2 = string.byte(s, i + 1) or 0x80
+		local b3 = string.byte(s, i + 2) or 0x80
+		return (b - 0xE0) * 4096 + (b2 - 0x80) * 64 + (b3 - 0x80), i + 3
+	elseif b >= 0xF0 and b < 0xF8 then
+		local b2 = string.byte(s, i + 1) or 0x80
+		local b3 = string.byte(s, i + 2) or 0x80
+		local b4 = string.byte(s, i + 3) or 0x80
+		return (b - 0xF0) * 262144 + (b2 - 0x80) * 4096 + (b3 - 0x80) * 64 + (b4 - 0x80), i + 4
+	end
+	return 0, i + 1
+end
+
+function Extract.display_width(s, end_byte)
+	local limit = end_byte or #s
+	if limit > #s then
+		limit = #s
+	end
+	local width = 0
+	local last_w = 0
+	local i = 1
+	while i <= limit do
+		local cp, next_i = decode_utf8(s, i)
+		if cp == 0xFE0F and last_w == 1 then
+			width = width + 1
+			last_w = 2
+		elseif cp == 0xFE0E and last_w == 2 then
+			width = width - 1
+			last_w = 1
+		else
+			local w = cp_width(cp)
+			width = width + w
+			if w > 0 then
+				last_w = w
+			end
+		end
+		i = next_i
+	end
+	return width
+end
+
+-- Simulates terminal line wrapping for `line` at `cols`, returning total visual
+-- rows consumed and a function/lookup for `(row_offset, col)` at a byte offset.
+local function wrap_position(line, end_byte, cols)
+	local limit = end_byte or #line
+	if limit > #line then
+		limit = #line
+	end
+	local row = 0
+	local col = 0
+	local last_w = 0
+	local i = 1
+	while i <= limit do
+		local cp, next_i = decode_utf8(line, i)
+		local w
+		if cp == 0xFE0F and last_w == 1 then
+			w = 1
+			last_w = 2
+		elseif cp == 0xFE0E and last_w == 2 then
+			if col > 0 then
+				col = col - 1
+			end
+			w = 0
+			last_w = 1
+		else
+			w = cp_width(cp)
+			if w > 0 then
+				last_w = w
+			end
+		end
+		if w > 0 then
+			if cols and cols > 0 then
+				if col + w > cols then
+					row = row + 1
+					col = w
+				else
+					col = col + w
+				end
+			else
+				col = col + w
+			end
+		end
+		i = next_i
+	end
+	return row, col
+end
+
+-- Home-row-first Kitty/Vimium hint alphabet (26 lowercase ASCII letters).
+local HINT_ALPHABET = "asdfghjklqwertyuiopzxcvbnm"
+
+-- Generates `count` prefix-free lowercase hint labels.
+function Extract.assign_labels(count)
+	local labels = {}
+	if not count or count <= 0 then
+		return labels
+	end
+	local n = #HINT_ALPHABET
+	if count <= n then
+		for i = 1, count do
+			labels[i] = string.sub(HINT_ALPHABET, i, i)
+		end
+		return labels
+	end
+
+	-- Reserve `k` letters from the tail of the alphabet as 2-letter prefixes so
+	-- `(n - k) + k * n >= count`, guaranteeing no label is a prefix of another.
+	local k = math.ceil((count - n) / (n - 1))
+	if k > n then
+		k = n
+	end
+	local singles = n - k
+	for i = 1, singles do
+		labels[#labels + 1] = string.sub(HINT_ALPHABET, i, i)
+		if #labels >= count then
+			return labels
+		end
+	end
+	for p = singles + 1, n do
+		local first = string.sub(HINT_ALPHABET, p, p)
+		for j = 1, n do
+			labels[#labels + 1] = first .. string.sub(HINT_ALPHABET, j, j)
+			if #labels >= count then
+				return labels
+			end
+		end
+	end
+	-- For > n*n items, extend with 3-letter codes under the final prefix.
+	local extra_idx = 1
+	while #labels < count do
+		local a = math.floor((extra_idx - 1) / n) % n + 1
+		local b = ((extra_idx - 1) % n) + 1
+		labels[#labels + 1] = string.sub(HINT_ALPHABET, n, n)
+			.. string.sub(HINT_ALPHABET, a, a)
+			.. string.sub(HINT_ALPHABET, b, b)
+		extra_idx = extra_idx + 1
+	end
+	return labels
+end
+
 function Extract.from_line(line)
 	local spans = {}
 	local out = {}
@@ -408,11 +630,60 @@ function Extract.from_lines(lines)
 		local line = lines[i]
 		if type(line) == "string" and #line > 0 then
 			local matches = Extract.from_line(line)
-			-- Reverse within the line or keep left-to-right? Left-to-right on the same line is natural.
 			for _, m in ipairs(matches) do
 				if not seen[m.value] then
 					seen[m.value] = true
-					table.insert(items, { value = m.value, kind = m.kind, line = i })
+					local col = (m.s > 1) and Extract.display_width(line, m.s - 1) or 0
+					local len = Extract.display_width(m.value)
+					table.insert(items, { value = m.value, kind = m.kind, line = i, col = col, len = len })
+				end
+			end
+		end
+	end
+	return items
+end
+
+-- Like from_lines, but tracks 0-based visual `(row, col)` accounting for terminal wrapping at `cols`.
+function Extract.from_screen(lines, cols)
+	local row_starts = {}
+	local cur_row = 0
+	for i = 1, #lines do
+		row_starts[i] = cur_row
+		local line = lines[i]
+		if type(line) == "string" and #line > 0 and type(cols) == "number" and cols > 0 then
+			local end_row = wrap_position(line, #line, cols)
+			cur_row = cur_row + end_row + 1
+		else
+			cur_row = cur_row + 1
+		end
+	end
+
+	local seen = {}
+	local items = {}
+	for i = #lines, 1, -1 do
+		local line = lines[i]
+		if type(line) == "string" and #line > 0 then
+			local matches = Extract.from_line(line)
+			for _, m in ipairs(matches) do
+				if not seen[m.value] then
+					seen[m.value] = true
+					local row_off, col = 0, 0
+					if m.s > 1 then
+						row_off, col = wrap_position(line, m.s - 1, cols)
+						if type(cols) == "number" and cols > 0 and col >= cols then
+							row_off = row_off + 1
+							col = 0
+						end
+					end
+					local len = Extract.display_width(m.value)
+					table.insert(items, {
+						value = m.value,
+						kind = m.kind,
+						line = i,
+						row = row_starts[i] + row_off,
+						col = col,
+						len = len,
+					})
 				end
 			end
 		end

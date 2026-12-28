@@ -1,0 +1,24 @@
+size 1280 800
+ready
+run "printf 'Resume: claude --resume abc-1234-def\nDocs:   https://github.com/stencil-hq/tern/releases\nError:  /Users/example/src/oh-my-tern/hints/window.luau:42:10\nConfig: ~/.config/tern/settings.json  and  src/extract.luau:12\n'"
+expect "src/extract.luau:12"
+plugins run plugin.hints.pick
+wait 200
+shot inplace
+key Space
+wait 150
+shot inplace-paste-mode
+key /
+wait 150
+shot list-mode
+type "github"
+wait 150
+shot filtered
+key Escape
+wait 150
+shot closed
+plugins run plugin.hints.pick
+wait 200
+key d
+wait 150
+shot after-single-key
