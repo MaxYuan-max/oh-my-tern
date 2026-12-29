@@ -1,0 +1,7 @@
+schema = 1
+id = "float-pane"
+name = "居中悬浮窗格"
+version = "0.1.3"
+description = "一键将当前窗格切换为居中 90% 悬浮窗，再按一次或焦点切到其他窗格时自动放回原分屏。"
+window = "window.luau"
+styles = ["float.css"]

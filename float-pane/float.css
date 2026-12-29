@@ -1,0 +1,12 @@
+section.tn-pane.pip.pip-focus:not(.web):not(.pip-dragging):not(.pip-expanded) {
+	left: 5% !important;
+	top: 5% !important;
+	right: auto !important;
+	bottom: auto !important;
+	width: 90% !important;
+	height: 90% !important;
+	max-width: none !important;
+	max-height: none !important;
+	border-radius: var(--r-panel, 14px) !important;
+	box-shadow: var(--sheet-drop, 0 22px 60px rgba(0, 0, 0, 0.5)) !important;
+}

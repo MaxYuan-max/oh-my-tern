@@ -1,0 +1,10 @@
+size 1280 800
+ready
+split right
+wait 200
+plugins run plugin.float-pane.toggle
+wait 400
+shot floated-90
+focus left
+wait 400
+shot autodocked
