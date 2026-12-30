@@ -190,7 +190,9 @@ def failover_host(host_name, ssh_spec, dry_run=False, force=False, run_ssh=_ssh,
     tag = host_tag(fqdn)
     config_dir = '"$HOME/.config/tern-%s"' % tag
     state_home = '"$HOME/.local/state-%s"' % tag
-    sock = '"$HOME/.config/tern-%s/daemon.sock"' % tag
+    log_dir = '"$HOME/.local/state-%s/tern/logs"' % tag
+    runtime_dir = '"/tmp/tern-$(id -u)"'
+    sock = '"/tmp/tern-$(id -u)/daemon.sock"'
     address = "%s@%s:%d" % (user, fqdn, port)
 
     if dry_run:
@@ -212,25 +214,34 @@ def failover_host(host_name, ssh_spec, dry_run=False, force=False, run_ssh=_ssh,
         "set -euo pipefail",
         "config_dir=" + config_dir,
         "state_home=" + state_home,
+        "log_dir=" + log_dir,
+        "runtime_dir=" + runtime_dir,
+        'socket_path="$runtime_dir/daemon.sock"',
         'tern_bin="$HOME/.local/bin/tern"',
-        'mkdir -p "$config_dir" "$state_home/tern/logs"',
-        'chmod 700 "$config_dir" "$state_home"',
+        'mkdir -p "$config_dir" "$log_dir" "$runtime_dir"',
+        'if [ -L "$runtime_dir" ] || [ ! -d "$runtime_dir" ] || [ ! -O "$runtime_dir" ]; then',
+        '  echo "refusing: $runtime_dir is not a directory owned by $(id -un)" >&2; exit 1',
+        "fi",
+        'chmod 700 "$config_dir" "$state_home" "$runtime_dir"',
+        'rm -f "${socket_path}.held"',
         'if [ ! -f "$config_dir/settings.json" ] && [ -f %s ]; then cp %s "$config_dir/settings.json"; fi' % (template_expr, template_expr),
+        "unset XDG_STATE_HOME",
+        'if [ -x /bin/bash ]; then export SHELL=/bin/bash; fi',
         'export TERN_CONFIG_DIR="$config_dir"',
-        'export TERN_DAEMON_SOCKET="$config_dir/daemon.sock"',
-        'export XDG_STATE_HOME="$state_home"',
-        'export STENCIL_LOG_DIR="$state_home/tern/logs"',
+        'export TERN_DAEMON_SOCKET="$socket_path"',
+        'export STENCIL_LOG_DIR="$log_dir"',
         'if ! pgrep -u "$(id -un)" -f "tern remote serve .*--state-dir $config_dir" >/dev/null; then',
         '  if ss -uln 2>/dev/null | grep -Eq "[:.]%d([[:space:]]|$)"; then' % port,
         '    echo "目标主机的 UDP %d 端口已被其他进程占用，请先释放或选择其他备用容器" >&2; exit 3' % port,
         "  fi",
-        '  setsid nohup "$tern_bin" remote serve --user --state-dir "$config_dir" --listen 0.0.0.0:%d </dev/null >>"$state_home/tern/logs/serve.out" 2>&1 &' % port,
+        '  setsid nohup "$tern_bin" remote serve --user --state-dir "$config_dir" --listen 0.0.0.0:%d </dev/null >>"$log_dir/serve.out" 2>&1 &' % port,
         "  sleep 2",
         "fi",
-        'if [ ! -S "$config_dir/daemon.sock" ]; then',
-        '  setsid nohup "$tern_bin" daemon --socket "$config_dir/daemon.sock" </dev/null >>"$state_home/tern/logs/daemon.out" 2>&1 &',
+        'if ! pgrep -u "$(id -un)" -f "tern daemon --socket $socket_path" >/dev/null; then',
+        '  rm -f "$socket_path"',
+        '  setsid nohup "$tern_bin" daemon --socket "$socket_path" </dev/null >>"$log_dir/daemon.out" 2>&1 &',
         "  for _ in $(seq 1 30); do",
-        '    TERN_PANE_SOCKET="$config_dir/daemon.sock" TERN_DAEMON_SOCKET="$config_dir/daemon.sock" "$tern_bin" ls --json >/dev/null 2>&1 && break',
+        '    TERN_PANE_SOCKET="$socket_path" TERN_DAEMON_SOCKET="$socket_path" "$tern_bin" ls --json >/dev/null 2>&1 && break',
         "    sleep 0.2",
         "  done",
         "fi",
@@ -248,11 +259,15 @@ def failover_host(host_name, ssh_spec, dry_run=False, force=False, run_ssh=_ssh,
     force_flag = " --force" if force else ""
     restore_script = (
         "set -euo pipefail\n"
-        "%s restore %s --socket %s%s\n"
-        'setsid nohup %s daemon --profile %s --socket %s --interval 120 </dev/null >>%s/tern/logs/snapshot.log 2>&1 &\n'
+        "unset XDG_STATE_HOME\n"
+        "if [ -x /bin/bash ]; then export SHELL=/bin/bash; fi\n"
+        "sock=" + sock + "\n"
+        "log_dir=" + log_dir + "\n"
+        '%s restore %s --socket "$sock"%s\n'
+        'setsid nohup %s daemon --profile %s --socket "$sock" --interval 120 </dev/null >>"$log_dir/snapshot.log" 2>&1 &\n'
     ) % (
-        snap_cmd, shlex.quote(profile), sock, force_flag,
-        snap_cmd, shlex.quote(profile), sock, state_home,
+        snap_cmd, shlex.quote(profile), force_flag,
+        snap_cmd, shlex.quote(profile),
     )
     restore_out = run_ssh(spec, restore_script, timeout=65).strip()
 

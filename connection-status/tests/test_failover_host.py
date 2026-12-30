@@ -136,8 +136,17 @@ class FailoverHostTests(unittest.TestCase):
                         return "tab 1: 2 panes"
                     if "remote host-key" in script:
                         self.assertIn("ss -uln", script)
+                        self.assertIn('runtime_dir="/tmp/tern-$(id -u)"', script)
+                        self.assertIn('socket_path="$runtime_dir/daemon.sock"', script)
+                        self.assertIn("unset XDG_STATE_HOME", script)
+                        self.assertNotIn("export XDG_STATE_HOME", script)
+                        self.assertIn("export SHELL=/bin/bash", script)
+                        self.assertIn('rm -f "${socket_path}.held"', script)
                         return "fingerprint SHA256:AAAA1111bbbb2222\nendpoint " + new_ep + "\n"
                     if " restore " in script:
+                        self.assertIn('sock="/tmp/tern-$(id -u)/daemon.sock"', script)
+                        self.assertIn("unset XDG_STATE_HOME", script)
+                        self.assertIn("export SHELL=/bin/bash", script)
                         return "restored 9 panes across 5 tabs"
                     raise AssertionError("unexpected ssh script: " + script)
 
