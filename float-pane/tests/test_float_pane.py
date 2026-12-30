@@ -211,30 +211,88 @@ class FloatPaneTests(unittest.TestCase):
                 self.assertLess(perf_open["restyled"]["max"], 250)
                 self.assertLess(perf_close["restyled"]["max"], 250)
 
-    def test_tab_switch_auto_docks_without_pulling_back(self):
-        with TemporaryDirectory(prefix="tern-float-tab-") as tmp:
+    def test_switch_tab_session_and_host_keeps_floats_independently(self):
+        with TemporaryDirectory(prefix="tern-float-persist-") as tmp:
             with _IsolatedTern(Path(tmp)) as app:
                 app.ctl("size", "1280", "800")
                 app.ctl("reduce-motion", "on")
                 app.ctl("split", "right")
                 app.ctl("wait", "200")
+                tab1_float = app.ctl("state")["focused"]["id"]
                 app.ctl("plugins", "load", str(SOURCE))
+
+                # 1. Float in Tab 1, switch to Tab 2, float independently in Tab 2.
                 app.ctl("plugins", "run", "plugin.float-pane.toggle")
                 app.ctl("wait", "350")
-                self.assertEqual(len(app.ctl("state")["pips"]), 1)
+                self.assertEqual([p["id"] for p in app.ctl("state")["pips"]], [tab1_float])
 
                 app.ctl("plugins", "run", "new_tab")
+                app.ctl("wait", "250")
+                self.assertEqual(app.ctl("state")["pips"], [])
+                app.ctl("split", "down")
+                app.ctl("wait", "200")
+                tab2_float = app.ctl("state")["focused"]["id"]
+                app.ctl("plugins", "run", "plugin.float-pane.toggle")
                 app.ctl("wait", "350")
-                st_new = app.ctl("state")
-                self.assertEqual(len(st_new["tabs"]), 2)
-                self.assertTrue(st_new["tabs"][1]["active"])
+                self.assertEqual([p["id"] for p in app.ctl("state")["pips"]], [tab2_float])
 
+                # Return to Tab 1: Tab 1's float is still centered 90% & focused!
                 app.ctl("plugins", "run", "previous_tab")
+                app.ctl("wait", "250")
+                st_t1 = app.ctl("state")
+                self.assertTrue(st_t1["tabs"][0]["active"])
+                self.assertEqual(st_t1["focused"]["id"], tab1_float)
+                self.assertEqual([(p["id"], p["mode"]) for p in st_t1["pips"]], [(tab1_float, "focus")])
+                stage = app.ctl("tree", ".tn-stage")["nodes"][0]["rect"]
+                fx, fy, fw, fh = app.ctl("tree", "section.tn-pane.pip.pip-focus")["nodes"][0]["rect"]
+                self.assertAlmostEqual(fw / stage[2], 0.9, delta=0.01)
+                self.assertAlmostEqual(fh / stage[3], 0.9, delta=0.01)
+                self.assertAlmostEqual((fx - stage[0]) / stage[2], 0.05, delta=0.01)
+                self.assertAlmostEqual((fy - stage[1]) / stage[3], 0.05, delta=0.01)
+
+                # Moving focus inside Tab 1 auto-docks Tab 1 ONLY; Tab 2's float stays intact!
+                app.ctl("focus", "left")
                 app.ctl("wait", "300")
-                st_old = app.ctl("state")
-                self.assertTrue(st_old["tabs"][0]["active"])
-                self.assertEqual(st_old["pips"], [])
-                self.assertEqual(len(st_old["panes"]), 2)
+                self.assertEqual(app.ctl("state")["pips"], [])
+
+                app.ctl("plugins", "run", "next_tab")
+                app.ctl("wait", "250")
+                st_t2 = app.ctl("state")
+                self.assertTrue(st_t2["tabs"][1]["active"])
+                self.assertEqual(st_t2["focused"]["id"], tab2_float)
+                self.assertEqual([(p["id"], p["mode"]) for p in st_t2["pips"]], [(tab2_float, "focus")])
+
+                # 2. Switch to Session B: hidden while in Session B, restored instantly when returning to Session A!
+                app.ctl("plugins", "run", "new_session")
+                app.ctl("wait", "250")
+                self.assertEqual(app.ctl("state")["pips"], [])
+
+                app.ctl("plugins", "run", "previous_tab_across_sessions")
+                app.ctl("wait", "250")
+                st_back_sess = app.ctl("state")
+                self.assertEqual(st_back_sess["focused"]["id"], tab2_float)
+                self.assertEqual([(p["id"], p["mode"]) for p in st_back_sess["pips"]], [(tab2_float, "focus")])
+
+                # 3. Switch to Remote Host, float there, switch away and back: remote float stays 90% & focused!
+                app.ctl("remote", "loopback", "user@remote-test:7709")
+                app.ctl("wait", "300")
+                self.assertEqual(app.ctl("state")["pips"], [])
+                app.ctl("split", "down")
+                app.ctl("wait", "200")
+                remote_float = app.ctl("state")["focused"]["id"]
+                app.ctl("plugins", "run", "plugin.float-pane.toggle")
+                app.ctl("wait", "350")
+                self.assertEqual([(p["id"], p["mode"]) for p in app.ctl("state")["pips"]], [(remote_float, "focus")])
+
+                app.ctl("plugins", "run", "previous_tab_across_sessions")
+                app.ctl("wait", "250")
+                self.assertEqual(app.ctl("state")["pips"], [])
+
+                app.ctl("plugins", "run", "next_tab_across_sessions")
+                app.ctl("wait", "250")
+                st_rem_back = app.ctl("state")
+                self.assertEqual(st_rem_back["focused"]["id"], remote_float)
+                self.assertEqual([(p["id"], p["mode"]) for p in st_rem_back["pips"]], [(remote_float, "focus")])
 
     def test_single_pane_guard_and_nested_three_pane_restore(self):
         with TemporaryDirectory(prefix="tern-float-nested-") as tmp:
@@ -423,22 +481,27 @@ class FloatPaneTests(unittest.TestCase):
                     before_cols,
                 )
 
-                # Auto-dock via switching to Tab 2: must stay on Tab 2 and restore Tab 1's Top / (BL | BR).
+                # Switching to Tab 2 hides Tab 1's float; returning to Tab 1 keeps it centered 90% until docked.
                 app.ctl("focus", "up")
                 app.ctl("wait", "150")
                 app.ctl("plugins", "run", "plugin.float-pane.toggle")
                 app.ctl("wait", "350")
                 app.ctl("plugins", "run", "next_tab")
-                app.ctl("wait", "350")
+                app.ctl("wait", "300")
                 st_tab2 = app.ctl("state")
                 self.assertTrue(st_tab2["tabs"][1]["active"])
+                self.assertEqual(st_tab2["pips"], [])
                 app.ctl("plugins", "run", "previous_tab")
                 app.ctl("wait", "250")
                 st_tab1 = app.ctl("state")
                 self.assertTrue(st_tab1["tabs"][0]["active"])
-                self.assertEqual(st_tab1["pips"], [])
+                self.assertEqual([(p["id"], p["mode"]) for p in st_tab1["pips"]], [(top_id, "focus")])
+                app.ctl("plugins", "run", "plugin.float-pane.toggle")
+                app.ctl("wait", "350")
+                st_restored = app.ctl("state")
+                self.assertEqual(st_restored["pips"], [])
                 self.assertEqual(
-                    {p["id"]: (p["cols"], p["rows"]) for p in st_tab1["panes"]},
+                    {p["id"]: (p["cols"], p["rows"]) for p in st_restored["panes"]},
                     before_cols,
                 )
 

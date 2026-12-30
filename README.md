@@ -10,7 +10,7 @@ Tern plugins, each one a directory with its own `plugin.toml`.
 | [agent-hud](./agent-hud) | A persistent floating **Agents** panel (`overlay.panel`, Tern 1.0.2+): state, elapsed time and location for every agent across tabs, with a row click that focuses its pane and a New agent button |
 | [hints](./hints) | Kitty-style in-place terminal hints (`overlay.modal`): paints single-key home-row badges (`a`, `s`, `d`…) directly over paths, links and resume commands (`pi --session`, `claude --resume`, `codex resume`) to copy, write-to-terminal or open/run, with `/` switching to a searchable list modal |
 | [smart-split](./smart-split) | Split the focused pane using real terminal cols/rows and split-tree awareness to keep readable dimensions (pairs with Tern's native `balance_splits`) |
-| [float-pane](./float-pane) | Toggle the focused split pane as a centered 90% × 90% floating pane (with real PTY resize), automatically docking back to its original split when focus moves to another pane or tab |
+| [float-pane](./float-pane) | Toggle the focused split pane as a centered 90% × 90% floating pane (with real PTY resize): persists per tab across tab/session/host switches and auto-docks back to its original split when focus moves to another pane in the same tab |
 
 ## Install
 

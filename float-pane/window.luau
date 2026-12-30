@@ -1,7 +1,8 @@
 --!strict
--- Toggle the focused split pane as a centered 90% × 90% floating pane,
--- and automatically dock it back to its original split whenever focus
--- moves to another pane or tab.
+-- Toggle the focused split pane as a centered 90% × 90% floating pane.
+-- Each tab keeps its own floating pane across tab/session/host switches;
+-- moving focus to another pane within the same tab automatically docks it
+-- back to its original split.
 
 type OriginSplit = {
 	tab: number,
@@ -11,21 +12,66 @@ type OriginSplit = {
 	snap: any?,
 }
 
-local activeFloat: number? = nil
-local activeOrigin: OriginSplit? = nil
-local armed = false
-local armTimer: any = nil
+type ManagedFloat = {
+	pane: number,
+	tab: number,
+	origin: OriginSplit?,
+	armed: boolean,
+	armTimer: any,
+}
 
-local function clearFloat()
-	if armTimer then
+local managedByTab: { [number]: ManagedFloat } = {}
+local tabByPane: { [number]: number } = {}
+
+local function cancelTimer(entry: ManagedFloat)
+	if entry.armTimer then
 		pcall(function()
-			armTimer:cancel()
+			entry.armTimer:cancel()
 		end)
-		armTimer = nil
+		entry.armTimer = nil
 	end
-	activeFloat = nil
-	activeOrigin = nil
-	armed = false
+end
+
+local function clearPane(pane: number)
+	local tab = tabByPane[pane]
+	if tab == nil then
+		return
+	end
+	tabByPane[pane] = nil
+	local entry = managedByTab[tab]
+	if entry and entry.pane == pane then
+		cancelTimer(entry)
+		managedByTab[tab] = nil
+	end
+end
+
+local function clearAll()
+	for _, entry in managedByTab do
+		cancelTimer(entry)
+	end
+	table.clear(managedByTab)
+	table.clear(tabByPane)
+end
+
+local function hasOtherManaged(excludeTab: number): boolean
+	for tab, _ in managedByTab do
+		if tab ~= excludeTab then
+			return true
+		end
+	end
+	return false
+end
+
+local function paneTab(cx: any, pane: number?, info: any?): number?
+	if not pane then
+		return nil
+	end
+	local pi = info or cx.session:pane(pane)
+	if pi and type(pi.tab) == "number" then
+		return pi.tab
+	end
+	local tab = cx.session:tab_of(pane)
+	return if type(tab) == "number" then tab else nil
 end
 
 local function countTiledLeaves(node: any): number
@@ -84,17 +130,17 @@ local function captureOrigin(cx: any, tab: number?, tree: any, pane: number): Or
 end
 
 local function dockManaged(cx: any, pane: number, revealFocus: boolean)
-	local origin = activeOrigin
-	clearFloat()
+	local tab = tabByPane[pane]
+	local entry = if tab ~= nil then managedByTab[tab] else nil
+	local origin = if entry and entry.pane == pane then entry.origin else nil
+	clearPane(pane)
 	local info = cx.session:pane(pane)
 	if not info or not info.floating then
 		return
 	end
 	if origin and origin.target and origin.dir then
 		local targetInfo = cx.session:pane(origin.target)
-		local targetTab = if targetInfo and type(targetInfo.tab) == "number"
-			then targetInfo.tab
-			else cx.session:tab_of(origin.target)
+		local targetTab = paneTab(cx, origin.target, targetInfo)
 		if targetInfo and not targetInfo.floating and targetTab == origin.tab then
 			local ok = cx.layout:dock(pane, origin.target, origin.dir, { focus = revealFocus })
 			if ok then
@@ -108,7 +154,7 @@ local function dockManaged(cx: any, pane: number, revealFocus: boolean)
 				return
 			end
 		end
-	elseif origin and origin.snap then
+	elseif origin and origin.snap and not hasOtherManaged(origin.tab) then
 		local cur = cx.session:focused()
 		local ok = cx.layout:restore(origin.snap)
 		if ok then
@@ -122,41 +168,44 @@ local function dockManaged(cx: any, pane: number, revealFocus: boolean)
 end
 
 tern.on("focus", function(ev: any, cx: any)
-	local current = activeFloat
-	if current == nil then
-		return
-	end
 	local actual = cx.session:focused()
 	local focused = if type(ev) == "table" and type(ev.pane) == "number" then ev.pane else actual
-	if actual == current or focused == current then
-		armed = true
-		if armTimer then
-			pcall(function()
-				armTimer:cancel()
-			end)
-			armTimer = nil
-		end
+	local targetPane = actual or focused
+	if not targetPane then
 		return
 	end
-	if armed then
-		dockManaged(cx, current, false)
+	local tab = paneTab(cx, targetPane, nil)
+	if tab == nil then
+		return
+	end
+	local entry = managedByTab[tab]
+	if not entry then
+		return
+	end
+	if actual == entry.pane or focused == entry.pane then
+		entry.armed = true
+		cancelTimer(entry)
+		return
+	end
+	if entry.armed then
+		dockManaged(cx, entry.pane, false)
 	end
 end)
 
 tern.on("pane_closed", function(ev: any, _cx: any)
-	if activeFloat ~= nil and type(ev) == "table" and ev.pane == activeFloat then
-		clearFloat()
+	if type(ev) == "table" and type(ev.pane) == "number" then
+		clearPane(ev.pane)
 	end
 end)
 
 tern.on("float_moved", function(ev: any, _cx: any)
-	if activeFloat ~= nil and type(ev) == "table" and ev.pane == activeFloat and ev.docked ~= nil then
-		clearFloat()
+	if type(ev) == "table" and type(ev.pane) == "number" and ev.docked ~= nil then
+		clearPane(ev.pane)
 	end
 end)
 
 tern.on("unload", function(_cx: any)
-	clearFloat()
+	clearAll()
 end)
 
 tern.command({
@@ -168,20 +217,20 @@ tern.command({
 			return
 		end
 		local info = cx.session:pane(pane)
-		if activeFloat == pane then
+		if tabByPane[pane] ~= nil then
 			dockManaged(cx, pane, true)
 			return
 		end
 		if info and info.floating then
-			clearFloat()
 			cx.layout:dock(pane, nil, nil, { focus = true })
 			return
 		end
-		if activeFloat ~= nil then
-			dockManaged(cx, activeFloat, false)
+
+		local tab = paneTab(cx, pane, info)
+		if tab ~= nil and managedByTab[tab] then
+			dockManaged(cx, managedByTab[tab].pane, false)
 		end
 
-		local tab = if info and type(info.tab) == "number" then info.tab else cx.session:tab_of(pane)
 		local tree = if tab then cx.session:layout(tab) else nil
 		if tree and countTiledLeaves(tree.root) < 2 then
 			cx:toast("info", "当前标签页只有一个窗格", "需要先分屏（至少 2 个窗格）才能悬浮当前窗格")
@@ -189,27 +238,37 @@ tern.command({
 		end
 
 		local origin = captureOrigin(cx, tab, tree, pane)
-		armed = false
 		local ok, err = cx.layout:float(pane, nil, "br", { focus = true, size = { 0.9, 0.9 } })
 		if not ok then
-			clearFloat()
 			cx:toast("error", "无法悬浮当前窗格", tostring(err or "当前窗格不支持悬浮"))
 			return
 		end
-		activeFloat = pane
-		activeOrigin = origin
+
+		if tab ~= nil then
+			local entry: ManagedFloat = {
+				pane = pane,
+				tab = tab,
+				origin = origin,
+				armed = false,
+				armTimer = nil,
+			}
+			managedByTab[tab] = entry
+			tabByPane[pane] = tab
+			entry.armTimer = tern.timer(400, function(tcx)
+				entry.armTimer = nil
+				if managedByTab[tab] ~= entry then
+					return
+				end
+				local actual = if tcx then tcx.session:focused() else pane
+				local actualTab = if tcx and actual then paneTab(tcx, actual, nil) else tab
+				if actual ~= nil and actual ~= pane and actualTab == tab then
+					dockManaged(tcx, pane, false)
+				else
+					entry.armed = true
+				end
+			end)
+		end
+
 		cx.layout:focus(pane)
-		armTimer = tern.timer(400, function(tcx)
-			armTimer = nil
-			if activeFloat ~= pane then
-				return
-			end
-			local actual = if tcx then tcx.session:focused() else pane
-			if actual ~= nil and actual ~= pane then
-				dockManaged(tcx, pane, false)
-			else
-				armed = true
-			end
-		end)
 	end,
 })
