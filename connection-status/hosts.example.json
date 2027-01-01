@@ -48,6 +48,12 @@
           "files": "container-box-live-audio-udp"
         }
       ],
+      "web_forwards": [
+        {
+          "name": "Dispatch Board",
+          "url": "http://127.0.0.1:18240/#dispatch"
+        }
+      ],
       "udp_forward": {
         "address": "user@192.0.2.15:7709",
         "ssh": "build-box",

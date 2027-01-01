@@ -28,6 +28,7 @@
 | `detail` | **连接主机** 列表里的说明。 |
 | `tunnel` | 可选，自动恢复隧道所需。`summary` 是路径说明；`ssh`、`target_host`、`target_port`、`files`、`doctor` 交给 `recover_tunnel.py`。省略表示该主机直接走 UDP，连接器不会检查或启动 SSH 隧道。 |
 | `extra_tunnels` | 可选，随主机一并维护的附加 SSH-framed UDP 隧道数组（如远端 Pi `/live` WebRTC 语音端口 `48376`）。每项含 `name`、`port`、`target_port`、`files`，可省略 `ssh`/`target_host` 以继承 `tunnel`；可选 `spares`（默认 1）、`keepalive`（默认 5）。 |
+| `web_forwards` | 可选，随主机重连恢复的 HTTP localhost 网页转发数组，每项含 `name`、`url`。重连成功并完成 Host 切换后按连接日志的 `since` 去重，通过 `cx:open(url)` 让 Tern 原生重建转发；按当前链接设置会打开一次默认浏览器。命令 `plugin.connection-status.recover-web-forwards` 可立即恢复当前主机的配置。 |
 | `failover` | 可选，NFS 会话快照与一键切机恢复配置。含 `profile`、`port`、`snap_script`（默认 `~/.local/bin/tern-session-snap`）与 `candidates`（备用容器 `{ label, ssh, detail }` 列表）。 |
 | `memory` | 可选，内存采样所需。`ssh` 是采集用的 SSH 目标；`kind` 为 `container`（cgroup v1 配额与工作集估算）或 `linux`（`/proc/meminfo`）。省略则该主机不显示内存。 |
 
@@ -35,6 +36,8 @@
 `hosts.json` 已被 `.gitignore` 忽略，仓库只含示例；配置里找不到的主机不会被当作本机采样。
 
 ## 版本记录
+
+1.16.22：新增主机级 `web_forwards`。Tern 在 Host 断开时会删除 localhost 网页转发；现在 UDP/SSH 自动重连成功并收起旧连接后，会按每次连接的日志 `since` 只恢复一次，避免轮询反复打开浏览器。后台恢复会先切到目标 Host 再切回原 Host；也可通过 `plugin.connection-status.recover-web-forwards` 手动立即恢复。`pdx-maxy` 配置使用 `http://127.0.0.1:18240/#dispatch` 恢复 Dispatch Board。
 
 1.16.20：新增命令面板动作 **切机恢复会话（从 NFS 快照）**（`plugin.connection-status.failover`）与 **立即保存会话快照（NFS）**（`plugin.connection-status.snapshot-save`），配套 `failover_host.py`。按 `hosts.json` 的 `failover` 配置选择备用容器或手动输入任意 SSH 目标，自动在新容器启动独立目录的 Tern UDP 服务、从共享 NFS 快照恢复全部标签页／分屏／会话、校验指纹与连通性、同步更新 `hosts.json` 与 `Tern/hosts` 并直接切换到新主机。
 

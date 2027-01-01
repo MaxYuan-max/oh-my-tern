@@ -55,6 +55,7 @@ if hostConfig then
 					else "SSH 隧道 → " .. entry.name,
 				tunnel = tunnel,
 				has_extra_tunnels = type(entry.extra_tunnels) == "table" and #entry.extra_tunnels > 0,
+				web_forwards = if type(entry.web_forwards) == "table" then entry.web_forwards else {},
 				failover = if type(entry.failover) == "table" then entry.failover else nil,
 			})
 			if port ~= "" then
@@ -1410,6 +1411,99 @@ local function hostOp(cx: any, title: string, op: () -> ()): boolean
 	return ok
 end
 
+-- Tern drops its localhost forwards when the owning host disconnects. Opening the configured link again
+-- recreates the forward through Tern's native remote-link path. cx:open uses the focused pane's host, so
+-- switch there first and put the previous host back afterwards when this was a background recovery.
+local webForwardRestores: { [string]: string } = {}
+local function restoreWebForwards(cx: any, target: any, hostId: number, force: boolean?): number
+	local configured = target.web_forwards
+	if type(configured) ~= "table" or #configured == 0 then
+		return 0
+	end
+	updateHosts(cx)
+	local host = nil
+	for _, candidate in hosts do
+		if candidate.id == hostId and candidate.kind == "remote" and candidate.state == "connected" then
+			host = candidate
+			break
+		end
+	end
+	if not host then
+		return 0
+	end
+	local info = view(host)
+	local since = if type(info.since) == "string" then info.since else ""
+	if since == "" and not force then
+		return 0
+	end
+	local signature = tostring(host.id) .. "|" .. (if since ~= "" then since else "manual")
+	local pending = {}
+	for _, forward in configured do
+		if type(forward) == "table" and type(forward.url) == "string" and string.match(forward.url, "^http://") then
+			local key = target.name .. "|" .. forward.url
+			if force or webForwardRestores[key] ~= signature then
+				table.insert(pending, forward)
+			end
+		end
+	end
+	if #pending == 0 then
+		return 0
+	end
+	local previous = cx.hosts:current()
+	local switched = previous ~= nil and previous.id ~= host.id
+	if switched and not hostOp(cx, target.name .. " 无法切换到网页转发主机", function()
+		cx.hosts:switch(host.id)
+	end) then
+		return 0
+	end
+	local restored = 0
+	for _, forward in pending do
+		local ok, failure = pcall(function()
+			cx:open(forward.url)
+		end)
+		if ok then
+			webForwardRestores[target.name .. "|" .. forward.url] = signature
+			restored += 1
+		else
+			cx:toast("error", target.name .. " 网页转发恢复失败", tostring(failure))
+		end
+	end
+	if switched and previous then
+		pcall(function()
+			cx.hosts:switch(previous.id)
+		end)
+	end
+	return restored
+end
+
+tern.command({
+	id = "recover-web-forwards",
+	title = "恢复当前主机网页端口转发",
+	available = function(_cx) return false end,
+	run = function(cx)
+		updateHosts(cx)
+		local focused = cx.session:focused()
+		local host = if focused then paneHosts[focused] else nil
+		local target = nil
+		if host then
+			for _, candidate in TUNNEL_HOSTS do
+				if type(candidate.web_forwards) == "table" and #candidate.web_forwards > 0
+					and sameTarget(host.address or "", candidate) then
+					target = candidate
+				end
+			end
+		end
+		if not target or not host or host.state ~= "connected" then
+			cx:toast("info", "当前主机没有网页端口转发配置", if host then host.name else "没有聚焦的 pane")
+			return
+		end
+		local restored = restoreWebForwards(cx, target, host.id, true)
+		if restored > 0 then
+			cx:toast("success", target.name .. " 已请求恢复网页转发", string.format("通过 Tern 重新打开 %d 个 localhost 链接", restored))
+		end
+	end,
+})
+
 -- Dials `address`; only once the log shows the new connection off the relay does it switch there and
 -- disconnect `replace` (the relay connections to the same machine).
 local function dial(cx: any, target: any, address: string, replace: { any })
@@ -1458,6 +1552,7 @@ local function dial(cx: any, target: any, address: string, replace: { any })
 					dropped += 1
 				end
 			end
+			restoreWebForwards(doneCx, target, added.id, false)
 			local detail = if #replace > 0 then string.format("已断开 %d 条中继连接，远端程序继续运行", dropped) else info.reason
 			doneCx:toast(if info.mode == "relay" then "info" else "success", target.name .. " · " .. brief(info), detail)
 		end)
@@ -1593,6 +1688,7 @@ local function connectPreferred(cx: any, target: any, silent: boolean?)
 				hostOp(doneCx, target.name .. " 无法收起旧连接", function() doneCx.hosts:disconnect(other.id) end)
 			end
 		end
+		restoreWebForwards(doneCx, target, id, false)
 		return true
 	end
 	for _, host in attachedTo(cx, target) do
